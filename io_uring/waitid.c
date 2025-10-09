@@ -299,6 +299,7 @@ static int io_waitid_wait(struct wait_queue_entry *wait, unsigned mode,
 		return 0;
 
 	list_del_init(&wait->entry);
+	iw->head = NULL;
 
 	/*
 	 * Cancel or issue is in progress. Leave ->head alone, so that whoever
