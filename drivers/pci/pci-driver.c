@@ -138,7 +138,8 @@ static const struct pci_device_id pci_device_id_any = {
  * structure or %NULL if there is no match.
  */
 static const struct pci_device_id *pci_match_device(struct pci_driver *drv,
-						    struct pci_dev *dev)
+						    struct pci_dev *dev,
+						    struct pci_device_id *id_copy)
 {
 	struct pci_dynid *dynid;
 	const struct pci_device_id *found_id = NULL, *ids;
@@ -151,7 +152,8 @@ static const struct pci_device_id *pci_match_device(struct pci_driver *drv,
 	spin_lock(&drv->dynids.lock);
 	list_for_each_entry(dynid, &drv->dynids.list, node) {
 		if (pci_match_one_device(&dynid->id, dev)) {
-			found_id = &dynid->id;
+			*id_copy = dynid->id;
+			found_id = id_copy;
 			break;
 		}
 	}
@@ -223,8 +225,10 @@ static ssize_t new_id_store(struct device_driver *driver, const char *buf,
 		pdev->class = class;
 		pdev->dev.release = _pci_free_device;
 
+		struct pci_device_id id_copy;
+
 		device_initialize(&pdev->dev);
-		if (pci_match_device(pdrv, pdev))
+		if (pci_match_device(pdrv, pdev, &id_copy))
 			retval = -EEXIST;
 
 		put_device(&pdev->dev);
@@ -418,12 +422,13 @@ out:
 static int __pci_device_probe(struct pci_driver *drv, struct pci_dev *pci_dev)
 {
 	const struct pci_device_id *id;
+	struct pci_device_id id_copy;
 	int error = 0;
 
 	if (drv->probe) {
 		error = -ENODEV;
 
-		id = pci_match_device(drv, pci_dev);
+		id = pci_match_device(drv, pci_dev, &id_copy);
 		if (id)
 			error = pci_call_probe(drv, pci_dev, id);
 	}
@@ -1534,12 +1539,13 @@ static int pci_bus_match(struct device *dev, const struct device_driver *drv)
 	struct pci_dev *pci_dev = to_pci_dev(dev);
 	struct pci_driver *pci_drv;
 	const struct pci_device_id *found_id;
+	struct pci_device_id id_copy;
 
 	if (!pci_dev->match_driver)
 		return 0;
 
 	pci_drv = (struct pci_driver *)to_pci_driver(drv);
-	found_id = pci_match_device(pci_drv, pci_dev);
+	found_id = pci_match_device(pci_drv, pci_dev, &id_copy);
 	if (found_id)
 		return 1;
 
