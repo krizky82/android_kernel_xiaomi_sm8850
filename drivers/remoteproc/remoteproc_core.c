@@ -2587,6 +2587,16 @@ int rproc_del(struct rproc *rproc)
 	if (!rproc)
 		return -EINVAL;
 
+	/*
+	 * Stop the crash handler from running or being queued again before the
+	 * remoteproc goes away. A crash reported from here on cannot queue the
+	 * work, and the stay-awake it took belongs to a device that is being
+	 * removed. If the work was still pending it will never run to release
+	 * the stay-awake taken when it was queued, so release it here.
+	 */
+	if (disable_work_sync(&rproc->crash_handler))
+		pm_relax(rproc->dev.parent);
+
 	/* TODO: make sure this works with rproc->power > 1 */
 	rproc_shutdown(rproc);
 
