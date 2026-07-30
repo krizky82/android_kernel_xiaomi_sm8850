@@ -3088,21 +3088,21 @@ static unsigned int bpf_iter_tcp_established_batch(struct seq_file *seq,
 	struct bpf_tcp_iter_state *iter = seq->private;
 	struct tcp_iter_state *st = &iter->state;
 	struct hlist_nulls_node *node;
-	unsigned int expected = 1;
-	struct sock *sk;
+	struct sock *sk = start_sk;
+	unsigned int expected = 0;
 
-	sock_hold(start_sk);
-	iter->batch[iter->end_sk++] = start_sk;
-
-	sk = sk_nulls_next(start_sk);
 	sk_nulls_for_each_from(sk, node) {
-		if (seq_sk_match(seq, sk)) {
-			if (iter->end_sk < iter->max_sk) {
-				sock_hold(sk);
-				iter->batch[iter->end_sk++] = sk;
-			}
-			expected++;
+		if (!seq_sk_match(seq, sk))
+			continue;
+		if (iter->end_sk < iter->max_sk) {
+			/* reqsk_queue_hash_req() inserts with sk_refcnt == 0
+			 * and refcount_set()s it after the bucket lock drops.
+			 */
+			if (unlikely(!refcount_inc_not_zero(&sk->sk_refcnt)))
+				continue;
+			iter->batch[iter->end_sk++] = sk;
 		}
+		expected++;
 	}
 	spin_unlock_bh(inet_ehash_lockp(hinfo, st->bucket));
 
@@ -3148,9 +3148,16 @@ again:
 	else
 		expected = bpf_iter_tcp_established_batch(seq, sk);
 
+	/* Every matching socket in the bucket was still unreferenced */
+	if (unlikely(!expected)) {
+		st->bucket++;
+		st->offset = 0;
+		goto again;
+	}
+
 	if (iter->end_sk == expected) {
 		iter->st_bucket_done = true;
-		return sk;
+		return iter->batch[0];
 	}
 
 	if (!resized && !bpf_iter_tcp_realloc_batch(iter, expected * 3 / 2)) {
@@ -3158,7 +3165,7 @@ again:
 		goto again;
 	}
 
-	return sk;
+	return iter->batch[0];
 }
 
 static void *bpf_iter_tcp_seq_start(struct seq_file *seq, loff_t *pos)
