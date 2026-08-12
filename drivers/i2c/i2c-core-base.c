@@ -1757,6 +1757,9 @@ void i2c_del_adapter(struct i2c_adapter *adap)
 		return;
 	}
 
+	/* This drains any in-flight writers of new clients. */
+	device_remove_file(&adap->dev, &dev_attr_new_device);
+
 	i2c_acpi_remove_space_handler(adap);
 	/* Tell drivers about this removal */
 	mutex_lock(&core_lock);
