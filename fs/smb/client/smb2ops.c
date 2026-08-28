@@ -1854,6 +1854,9 @@ smb2_copychunk_range(const unsigned int xid,
 	int chunks_copied = 0;
 	bool chunk_sizes_updated = false;
 	ssize_t bytes_written, total_bytes_written = 0;
+	bool reverse = false;
+	u64 max_chunk = 0;
+	u32 chunk_len;
 
 	pcchunk = kmalloc(sizeof(struct copychunk_ioctl), GFP_KERNEL);
 	if (pcchunk == NULL)
@@ -1880,11 +1883,28 @@ smb2_copychunk_range(const unsigned int xid,
 				   trgtfile->fid.volatile_fid, tcon->tid,
 				   tcon->ses->Suid, src_off, dest_off, len);
 
+	/*
+	 * A right shift within one file with overlapping ranges must be copied
+	 * backwards, with no chunk longer than the shift distance, or data is
+	 * overwritten before it has been read.
+	 */
+	if (srcfile == trgtfile && dest_off > src_off &&
+	    dest_off - src_off < len) {
+		reverse = true;
+		max_chunk = dest_off - src_off;
+		src_off += len;
+		dest_off += len;
+	}
+
 	while (len > 0) {
-		pcchunk->SourceOffset = cpu_to_le64(src_off);
-		pcchunk->TargetOffset = cpu_to_le64(dest_off);
-		pcchunk->Length =
-			cpu_to_le32(min_t(u64, len, tcon->max_bytes_chunk));
+		chunk_len = min_t(u64, len, tcon->max_bytes_chunk);
+		if (reverse && chunk_len > max_chunk)
+			chunk_len = max_chunk;
+		pcchunk->SourceOffset =
+			cpu_to_le64(reverse ? src_off - chunk_len : src_off);
+		pcchunk->TargetOffset =
+			cpu_to_le64(reverse ? dest_off - chunk_len : dest_off);
+		pcchunk->Length = cpu_to_le32(chunk_len);
 
 		/* Request server copy to target from src identified by key */
 		kfree(retbuf);
@@ -1922,8 +1942,18 @@ smb2_copychunk_range(const unsigned int xid,
 			chunks_copied++;
 
 			bytes_written = le32_to_cpu(retbuf->TotalBytesWritten);
-			src_off += bytes_written;
-			dest_off += bytes_written;
+			if (reverse) {
+				/* a short write cannot be resumed backwards */
+				if (bytes_written < chunk_len) {
+					rc = -EIO;
+					goto cchunk_out;
+				}
+				src_off -= bytes_written;
+				dest_off -= bytes_written;
+			} else {
+				src_off += bytes_written;
+				dest_off += bytes_written;
+			}
 			len -= bytes_written;
 			total_bytes_written += bytes_written;
 
@@ -3763,6 +3793,7 @@ static long smb3_insert_range(struct file *file, struct cifs_tcon *tcon,
 	struct inode *inode = file_inode(file);
 	struct cifsInodeInfo *cifsi = CIFS_I(inode);
 	__u64 count, old_eof, new_eof;
+	ssize_t copied;
 
 	xid = get_xid();
 
@@ -3792,9 +3823,11 @@ static long smb3_insert_range(struct file *file, struct cifs_tcon *tcon,
 	netfs_resize_file(&cifsi->netfs, i_size_read(inode), true);
 	fscache_resize_cookie(cifs_inode_cookie(inode), i_size_read(inode));
 
-	rc = smb2_copychunk_range(xid, cfile, cfile, off, count, off + len);
-	if (rc < 0)
+	copied = smb2_copychunk_range(xid, cfile, cfile, off, count, off + len);
+	if (copied < 0) {
+		rc = copied;
 		goto out_2;
+	}
 	cifsi->netfs.zero_point = new_eof;
 
 	rc = smb3_zero_data(file, tcon, off, len, xid);
