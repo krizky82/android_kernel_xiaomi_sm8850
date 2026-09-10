@@ -1534,7 +1534,8 @@ skip_child_forget:
 		local_bh_enable();
 		sock_put(child);
 
-		cond_resched();
+		if (!has_current_bpf_ctx())
+			cond_resched();
 	}
 	/* Free all the reqs queued in rskq_rst_head. */
 	spin_lock_bh(&queue->fastopenq.lock);
