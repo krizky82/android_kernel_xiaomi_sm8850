@@ -1741,6 +1741,15 @@ static void expr_field_str(struct hist_field *field, char *expr)
 		if (flags_str) {
 			strcat(expr, ".");
 			strcat(expr, flags_str);
+
+			/* the bucket size is part of the key specification */
+			if (field->buckets) {
+				char str[HIST_CONST_DIGITS_MAX];
+
+				snprintf(str, HIST_CONST_DIGITS_MAX, "=%lu",
+					 field->buckets);
+				strcat(expr, str);
+			}
 		}
 	}
 }
@@ -3049,7 +3058,7 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
 		key_field = hist_data->fields[i];
 		if (!first)
 			strcat(cmd, ",");
-		strcat(cmd, key_field->field->name);
+		expr_field_str(key_field, cmd);
 		first = false;
 	}
 
