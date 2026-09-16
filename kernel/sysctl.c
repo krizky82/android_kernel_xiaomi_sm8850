@@ -1329,7 +1329,9 @@ static int proc_do_cad_pid(const struct ctl_table *table, int write, void *buffe
 	pid_t tmp;
 	int r;
 
-	tmp = pid_vnr(cad_pid);
+	rcu_read_lock();
+	tmp = pid_vnr(READ_ONCE(cad_pid));
+	rcu_read_unlock();
 
 	r = __do_proc_dointvec(&tmp, table, write, buffer,
 			       lenp, ppos, NULL, NULL);
@@ -1340,7 +1342,10 @@ static int proc_do_cad_pid(const struct ctl_table *table, int write, void *buffe
 	if (!new_pid)
 		return -ESRCH;
 
-	put_pid(xchg(&cad_pid, new_pid));
+	new_pid = xchg(&cad_pid, new_pid);
+	/* wait for lockless readers before dropping the old reference */
+	synchronize_rcu();
+	put_pid(new_pid);
 	return 0;
 }
 

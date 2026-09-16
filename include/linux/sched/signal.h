@@ -566,7 +566,12 @@ static inline sigset_t *sigmask_to_save(void)
 
 static inline int kill_cad_pid(int sig, int priv)
 {
-	return kill_pid(cad_pid, sig, priv);
+	int ret;
+
+	rcu_read_lock();
+	ret = kill_pid(READ_ONCE(cad_pid), sig, priv);
+	rcu_read_unlock();
+	return ret;
 }
 
 /* These can be the second arg to send_sig_info/send_group_sig_info.  */
