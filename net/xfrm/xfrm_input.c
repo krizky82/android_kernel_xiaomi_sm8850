@@ -457,6 +457,7 @@ int xfrm_input(struct sk_buff *skb, int nexthdr, __be32 spi, int encap_type)
 {
 	const struct xfrm_state_afinfo *afinfo;
 	struct net *net = dev_net(skb->dev);
+	struct net_device *dev = skb->dev;
 	int err;
 	__be32 seq;
 	__be32 seq_hi;
@@ -483,7 +484,7 @@ int xfrm_input(struct sk_buff *skb, int nexthdr, __be32 spi, int encap_type)
 					       LINUX_MIB_XFRMINSTATEINVALID);
 
 			if (encap_type == -1)
-				dev_put(skb->dev);
+				dev_put(dev);
 			goto drop;
 		}
 
@@ -638,18 +639,27 @@ lock:
 		XFRM_SKB_CB(skb)->seq.input.low = seq;
 		XFRM_SKB_CB(skb)->seq.input.hi = seq_hi;
 
-		dev_hold(skb->dev);
+		dev_hold(dev);
 
 		if (crypto_done)
 			nexthdr = x->type_offload->input_tail(x, skb);
 		else
 			nexthdr = x->type->input(x, skb);
 
-		if (nexthdr == -EINPROGRESS)
+		if (nexthdr == -EINPROGRESS) {
+			/* an async pass already holds the reference to keep */
+			if (async)
+				dev_put(dev);
 			return 0;
-resume:
-		dev_put(skb->dev);
+		}
 
+		dev_put(dev);
+resume:
+		/*
+		 * After async resumption the device reference taken before
+		 * the crypto operation is still held. It is dropped once the
+		 * packet has been handed on.
+		 */
 		spin_lock(&x->lock);
 		if (nexthdr < 0) {
 			if (nexthdr == -EBADMSG) {
@@ -704,9 +714,13 @@ resume:
 		crypto_done = false;
 	} while (!err);
 
+	/* xfrm_rcv_cb() may point skb->dev at a tunnel device without a ref */
+	rcu_read_lock();
 	err = xfrm_rcv_cb(skb, family, x->type->proto, 0);
-	if (err)
+	if (err) {
+		rcu_read_unlock();
 		goto drop;
+	}
 
 	nf_reset_ct(skb);
 
@@ -717,6 +731,9 @@ resume:
 		if (skb_valid_dst(skb))
 			skb_dst_drop(skb);
 		gro_cells_receive(&gro_cells, skb);
+		rcu_read_unlock();
+		if (async)
+			dev_put(dev);
 		return 0;
 	} else {
 		xo = xfrm_offload(skb);
@@ -724,11 +741,9 @@ resume:
 			xfrm_gro = xo->flags & XFRM_GRO;
 
 		err = -EAFNOSUPPORT;
-		rcu_read_lock();
 		afinfo = xfrm_state_afinfo_get_rcu(x->props.family);
 		if (likely(afinfo))
 			err = afinfo->transport_finish(skb, xfrm_gro || async);
-		rcu_read_unlock();
 		if (xfrm_gro) {
 			sp = skb_sec_path(skb);
 			if (sp)
@@ -736,9 +751,11 @@ resume:
 			if (skb_valid_dst(skb))
 				skb_dst_drop(skb);
 			gro_cells_receive(&gro_cells, skb);
-			return err;
 		}
 
+		rcu_read_unlock();
+		if (async)
+			dev_put(dev);
 		return err;
 	}
 
@@ -747,6 +764,8 @@ drop_unlock:
 drop:
 	xfrm_rcv_cb(skb, family, x && x->type ? x->type->proto : nexthdr, -1);
 	kfree_skb(skb);
+	if (async)
+		dev_put(dev);
 	return 0;
 }
 EXPORT_SYMBOL(xfrm_input);
