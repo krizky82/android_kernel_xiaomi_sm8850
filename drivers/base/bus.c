@@ -761,10 +761,10 @@ static int __must_check bus_rescan_devices_helper(struct device *dev,
 	int ret = 0;
 
 	if (!dev->driver) {
-		if (dev->parent && dev->bus->need_parent_lock)
+		if (dev_needs_parent_lock(dev))
 			device_lock(dev->parent);
 		ret = device_attach(dev);
-		if (dev->parent && dev->bus->need_parent_lock)
+		if (dev_needs_parent_lock(dev))
 			device_unlock(dev->parent);
 	}
 	return ret < 0 ? ret : 0;
