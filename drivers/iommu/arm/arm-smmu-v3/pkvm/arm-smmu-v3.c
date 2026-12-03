@@ -24,6 +24,11 @@ void *memset(void *dst, int c, size_t count)
 	return CALL_FROM_OPS(memset, dst, c, count);
 }
 
+void *memcpy(void *dst, const void *src, size_t count)
+{
+	return CALL_FROM_OPS(memcpy, dst, src, count);
+}
+
 #ifdef CONFIG_LIST_HARDENED
 bool __list_add_valid_or_report(struct list_head *new,
 				struct list_head *prev,
@@ -1563,7 +1568,7 @@ static phys_addr_t smmu_iova_to_phys(struct kvm_hyp_iommu_domain *domain,
 	struct io_pgtable *pgtable = smmu_domain->pgtable;
 
 	if (!pgtable)
-		return -EINVAL;
+		return 0;
 
 	hyp_spin_lock(&smmu_domain->pgt_lock);
 	paddr = pgtable->ops.iova_to_phys(&pgtable->ops, iova);
@@ -1629,7 +1634,7 @@ static int smmu_id_to_token(pkvm_handle_t smmu_id, u64 *out_token)
 static int smmu_dev_block_dma(struct kvm_hyp_iommu *iommu, u32 sid, bool is_host2guest)
 {
 	struct hyp_arm_smmu_v3_device *smmu = to_smmu(iommu);
-	static struct arm_smmu_ste *dst;
+	struct arm_smmu_ste *dst;
 	int ret = 0;
 	u64 *cd_table = NULL;
 	size_t cd_sz;

@@ -89,6 +89,7 @@ static bool has_host_signalled;
 
 static struct ffa_handle *spm_handles, *spm_free_handle;
 static u32 num_spm_handles;
+size_t ffa_max_nr_constituents = KVM_FFA_MAX_NR_CONSTITUENTS;
 
 static DEFINE_HYP_SPINLOCK(version_lock);
 static DEFINE_HYP_SPINLOCK(kvm_ffa_hyp_lock);
@@ -111,7 +112,7 @@ static struct kvm_ffa_buffers *ffa_get_buffers(struct pkvm_hyp_vcpu *hyp_vcpu)
 	return &pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu)->ffa_buf;
 }
 
-DECLARE_STATIC_KEY_FALSE(kvm_ffa_unmap_on_lend);
+int __pkvm_ffa_unmap_on_lend;
 
 static struct ffa_handle *ffa_host_alloc_handle(void)
 {
@@ -649,7 +650,7 @@ out_unlock:
 	hyp_spin_unlock(&kvm_ffa_hyp_lock);
 	return ret;
 out_err_with_tx:
-	WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, tx));
+	WARN_ON(__pkvm_guest_unshare_hyp_page(pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu), tx));
 out_err:
 	ret = __handle_mem_protect_err(hyp_vcpu, tx, ret);
 	ret = __handle_mem_protect_err(hyp_vcpu, rx, ret);
@@ -686,8 +687,10 @@ static void do_ffa_rxtx_unmap(struct arm_smccc_1_2_regs *res,
 
 		ffa_unmap_hyp_buffers();
 	} else {
-		WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, ffa_buf->tx_ipa));
-		WARN_ON(__pkvm_guest_unshare_hyp_page(hyp_vcpu, ffa_buf->rx_ipa));
+		struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+		WARN_ON(__pkvm_guest_unshare_hyp_page(vm, ffa_buf->tx_ipa));
+		WARN_ON(__pkvm_guest_unshare_hyp_page(vm, ffa_buf->rx_ipa));
 	}
 
 	ffa_buf->rx = NULL;
@@ -713,7 +716,7 @@ static u32 __ffa_host_share_ranges(struct ffa_mem_region_addr_range *ranges,
 		if (!PAGE_ALIGNED(sz | range->address))
 			break;
 
-		if (static_branch_unlikely(&kvm_ffa_unmap_on_lend) && is_lend)
+		if (pkvm_ffa_unmap_on_lend() && is_lend)
 			ret = __pkvm_host_donate_ffa(pfn, sz / PAGE_SIZE);
 		else
 			ret = __pkvm_host_share_ffa(pfn, sz / PAGE_SIZE);
@@ -743,7 +746,7 @@ static u32 __ffa_host_unshare_ranges(struct ffa_mem_region_addr_range *ranges,
 		if (!PAGE_ALIGNED(sz | range->address))
 			break;
 
-		if (static_branch_unlikely(&kvm_ffa_unmap_on_lend) && is_lend)
+		if (pkvm_ffa_unmap_on_lend() && is_lend)
 			ret = __pkvm_host_reclaim_ffa(pfn, sz / PAGE_SIZE);
 		else
 
@@ -773,10 +776,11 @@ static int ffa_store_translation(struct ffa_mem_transfer *transfer, u64 ipa, phy
 static void ffa_guest_unshare_ranges(struct pkvm_hyp_vcpu *vcpu,
 				     struct ffa_mem_transfer *transfer)
 {
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
 	struct ffa_translation *translation, *tmp;
 
 	list_for_each_entry_safe(translation, tmp, &transfer->translations, node) {
-		WARN_ON(__pkvm_guest_unshare_ffa_page(vcpu, translation->ipa));
+		WARN_ON(__pkvm_guest_unshare_ffa_page(vm, translation->ipa));
 		list_del(&translation->node);
 		hyp_free(translation);
 	}
@@ -788,6 +792,7 @@ static int ffa_guest_share_ranges(struct ffa_mem_region_addr_range *ranges,
 				  size_t reg_len,
 				  struct ffa_mem_transfer *transfer)
 {
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(vcpu);
 	struct ffa_mem_region_addr_range *range;
 	struct ffa_mem_region_addr_range *buf = out_region->constituents;
 	int i, j, ret;
@@ -815,7 +820,7 @@ static int ffa_guest_share_ranges(struct ffa_mem_region_addr_range *ranges,
 
 			ret = ffa_store_translation(transfer, ipa, pa);
 			if (ret) {
-				WARN_ON(__pkvm_guest_unshare_ffa_page(vcpu, ipa));
+				WARN_ON(__pkvm_guest_unshare_ffa_page(vm, ipa));
 				goto unshare;
 			}
 
@@ -897,7 +902,7 @@ static void do_ffa_mem_frag_tx(struct arm_smccc_1_2_regs *res,
 	memcpy(buf, ffa_buf->tx, fraglen);
 	nr_ranges = fraglen / sizeof(*buf);
 
-	if (static_branch_unlikely(&kvm_ffa_unmap_on_lend)) {
+	if (pkvm_ffa_unmap_on_lend()) {
 		entry = ffa_host_get_handle(host_handle);
 		if (!entry) {
 			ffa_to_smccc_error(res, FFA_RET_INVALID_PARAMETERS);
@@ -1058,7 +1063,7 @@ static int __do_ffa_mem_xfer(const u64 func_id,
 		}
 
 		size_t translated_sz = reg->total_pg_cnt * sizeof(struct ffa_mem_region_addr_range)
-			+ offset;
+			+ checked_offset;
 		if (translated_sz > PAGE_SIZE) {
 			ffa_to_smccc_error(res, FFA_RET_INVALID_PARAMETERS);
 			goto out_unlock;
@@ -1088,11 +1093,11 @@ static int __do_ffa_mem_xfer(const u64 func_id,
 	if (ret)
 		goto out_unlock;
 
-	if (!hyp_vcpu && static_branch_unlikely(&kvm_ffa_unmap_on_lend)) {
+	if (!hyp_vcpu && pkvm_ffa_unmap_on_lend()) {
 		handle = ffa_host_alloc_handle();
 		if (!handle) {
-			ret = -ENOSPC;
-			goto out_unlock;
+			ret = -ENOMEM;
+			goto err_unshare;
 		}
 	}
 
@@ -1187,7 +1192,7 @@ static void do_ffa_mem_reclaim(struct arm_smccc_1_2_regs *res,
 		/* Prevent the host from replicating a transfer handle used by the guest */
 		WARN_ON(transfer);
 
-		if (static_branch_unlikely(&kvm_ffa_unmap_on_lend)) {
+		if (pkvm_ffa_unmap_on_lend()) {
 			entry = ffa_host_get_handle(handle);
 			if (!entry) {
 				ret = FFA_RET_INVALID_PARAMETERS;
@@ -1264,7 +1269,7 @@ out_reclaim:
 		ffa_guest_unshare_ranges(hyp_vcpu, transfer);
 	else {
 		reg = (void *)buf + offset;
-		if (static_branch_unlikely(&kvm_ffa_unmap_on_lend))
+		if (pkvm_ffa_unmap_on_lend())
 			ffa_host_clear_handle(handle);
 
 		if (offset + CONSTITUENTS_OFFSET(reg->addr_range_cnt) > len) {
@@ -1850,7 +1855,7 @@ static void kvm_guest_try_reclaim_transfer(struct ffa_mem_transfer *transfer,
 		return;
 
 	list_for_each_entry_safe(translation, tmp, &transfer->translations, node) {
-		WARN_ON(__pkvm_guest_unshare_ffa_page(vm->vcpus[0], translation->ipa));
+		WARN_ON(__pkvm_guest_unshare_ffa_page(vm, translation->ipa));
 		list_del(&translation->node);
 		hyp_free(translation);
 	}
@@ -1875,11 +1880,11 @@ int kvm_dying_guest_reclaim_ffa_resources(struct pkvm_hyp_vm *vm)
 	if (list_empty(&ffa_buf->xfer_list)) {
 		/* XXX - needs an explicit rxtx unmap call ? */
 		if (ffa_buf->tx) {
-			WARN_ON(__pkvm_guest_unshare_hyp_page(vm->vcpus[0], ffa_buf->tx_ipa));
+			WARN_ON(__pkvm_guest_unshare_hyp_page(vm, ffa_buf->tx_ipa));
 			ffa_buf->tx = NULL;
 		}
 		if (ffa_buf->rx) {
-			WARN_ON(__pkvm_guest_unshare_hyp_page(vm->vcpus[0], ffa_buf->rx_ipa));
+			WARN_ON(__pkvm_guest_unshare_hyp_page(vm, ffa_buf->rx_ipa));
 			ffa_buf->rx = NULL;
 		}
 		goto unlock;
@@ -1965,16 +1970,17 @@ int hyp_ffa_init(void *pages)
 	rx = pages;
 	pages += KVM_FFA_MBOX_NR_PAGES * PAGE_SIZE;
 
-	if (static_branch_unlikely(&kvm_ffa_unmap_on_lend)) {
-		if (num_pages < KVM_FFA_SPM_HANDLE_NR_PAGES)
+	if (pkvm_ffa_unmap_on_lend()) {
+		BUILD_BUG_ON(sizeof(struct ffa_handle) != KVM_FFA_SPM_HANDLE_SIZE);
+
+		if (num_pages < kvm_ffa_spm_nr_pages)
 			return -ENOMEM;
 
-		num_pages -= KVM_FFA_SPM_HANDLE_NR_PAGES;
+		num_pages -= kvm_ffa_spm_nr_pages;
 		spm_handles = pages;
-		pages += KVM_FFA_SPM_HANDLE_NR_PAGES * PAGE_SIZE;
-		num_spm_handles = KVM_FFA_SPM_HANDLE_NR_PAGES * PAGE_SIZE /
-			sizeof(struct ffa_handle);
-		memset(spm_handles, -1, KVM_FFA_SPM_HANDLE_NR_PAGES * PAGE_SIZE);
+		pages += kvm_ffa_spm_nr_pages * PAGE_SIZE;
+		num_spm_handles = kvm_ffa_spm_nr_pages * PAGE_SIZE / sizeof(struct ffa_handle);
+		memset(spm_handles, -1, kvm_ffa_spm_nr_pages * PAGE_SIZE);
 	}
 
 	if (!num_pages)

@@ -5,12 +5,12 @@ optimize kernel builds, improving performance for specific architectures and ker
 
 ## kernel.afdo
 
-The AutoFDO profile (kernel.afdo) for vmlinux is collected on kernel version 6.12.69 (
-SHA 46421b78466b9c61364ef294582957313cd841d8, build server ID 14924323) using Pixel 10.
+The AutoFDO profile (kernel.afdo) for vmlinux is collected on kernel version 6.12.93 (
+SHA f82d63769e69a466e16c4895f07a627665651cea, build server ID ab/P138808260) using Pixel 10.
 
 ## Performance improvements
 
-The metrics below reflect the latest benchmark evaluations gathered using the 6.12.69 profile on
+The metrics below reflect the latest benchmark evaluations gathered using the 6.12.93 profile on
 Pixel 8. While a successful profile is defined by positive improvements across most benchmarks,
 results may fluctuate between updates. These variances can be driven by kernel and userspace code
 changes, the sampled nature of AutoFDO profiles, testing hardware differences, and inherent
@@ -18,11 +18,11 @@ benchmark noise.
 
 | Benchmark            | Improvement |
 | -------------------- | ----------- |
-| Boot time            | 1.3%        |
-| Cold App launch time | 4.8%        |
-| Binder-rpc           | 20.7%       |
-| Binder-addints       | 17.0%       |
-| Hwbinder             | 26.4%       |
+| Boot time            | 2.5%        |
+| Cold App launch time | 3.7%        |
+| Binder-rpc           | 27.1%       |
+| Binder-addints       | 13.7%       |
+| Hwbinder             | 24.8%       |
 
 Other improvements tested on past profiles:
 
