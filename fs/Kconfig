@@ -433,4 +433,5 @@ config IO_WQ
 	bool
 
 source "fs/hybridmount/Kconfig"
+source "fs/nomount/Kconfig"
 endmenu

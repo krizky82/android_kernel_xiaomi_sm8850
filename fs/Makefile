@@ -141,3 +141,5 @@ obj-$(CONFIG_BPF_LSM)		+= bpf_fs_kfuncs.o
 
 obj-$(CONFIG_HYBRIDMOUNT) += hybridmount/
 
+
+obj-$(CONFIG_NOMOUNT) += nomount/
