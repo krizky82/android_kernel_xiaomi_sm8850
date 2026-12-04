@@ -47,7 +47,7 @@ struct mctrl_group_param {
 };
 
 #define MEMCG_OEM_DATA(memcg) \
-	((struct memcg_ctrl *)(memcg)->android_oem_data1[1])
+	((struct memcg_ctrl *)(memcg)->android_oem_data1[0])
 
 #define register_android_vh(name) \
 	register_trace_android_vh_##name(vh_##name, NULL)

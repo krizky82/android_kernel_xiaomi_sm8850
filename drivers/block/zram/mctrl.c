@@ -116,7 +116,7 @@ static int memcg_ctrl_alloc(struct mem_cgroup *memcg, bool atomic)
 	/* percentage */
 	mctrl->refault_ratio = 50;
 
-	ori_mctrl = (atomic64_t *)&memcg->android_oem_data1[1];
+	ori_mctrl = (atomic64_t *)&memcg->android_oem_data1[0];
 	if (atomic64_cmpxchg(ori_mctrl, 0, (u64)mctrl) != 0)
 		kfree(mctrl);
 
@@ -130,7 +130,7 @@ static void memcg_ctrl_free(struct mem_cgroup *memcg)
 	if (!mctrl)
 		return;
 
-	memcg->android_oem_data1[1] = 0;
+	memcg->android_oem_data1[0] = 0;
 	kfree(mctrl);
 }
 
