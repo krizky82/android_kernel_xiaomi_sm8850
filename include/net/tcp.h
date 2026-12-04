@@ -376,6 +376,8 @@ static inline void tcp_dec_quickack_mode(struct sock *sk)
 #define	TCP_ECN_QUEUE_CWR	2
 #define	TCP_ECN_DEMAND_CWR	4
 #define	TCP_ECN_SEEN		8
+#define	TCP_ECN_LOW		16
+#define	TCP_ECN_ECT_PERMANENT	32
 
 enum tcp_tw_status {
 	TCP_TW_SUCCESS = 0,
@@ -796,6 +798,39 @@ static inline void tcp_fast_path_check(struct sock *sk)
 
 u32 tcp_delack_max(const struct sock *sk);
 
+static inline void tcp_set_ecn_low_from_dst(struct sock *sk,
+					    const struct dst_entry *dst)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+
+	if (dst_feature(dst, RTAX_FEATURE_ECN_LOW))
+		tp->ecn_flags |= TCP_ECN_LOW;
+}
+
+/* KMI-safe bitfield accessors backed by struct tcp_sock->unused (5 bits) */
+static inline u8 tcp_get_fast_ack_mode(const struct tcp_sock *tp)
+{
+	return tp->unused & 0x3;
+}
+
+static inline void tcp_set_fast_ack_mode(struct tcp_sock *tp, u8 mode)
+{
+	tp->unused = (tp->unused & ~0x3) | (mode & 0x3);
+}
+
+static inline bool tcp_get_tlp_orig_data_app_limited(const struct tcp_sock *tp)
+{
+	return !!(tp->unused & 0x4);
+}
+
+static inline void tcp_set_tlp_orig_data_app_limited(struct tcp_sock *tp, bool v)
+{
+	if (v)
+		tp->unused |= 0x4;
+	else
+		tp->unused &= ~0x4;
+}
+
 /* Compute the actual rto_min value */
 static inline u32 tcp_rto_min(const struct sock *sk)
 {
@@ -901,6 +936,11 @@ static inline u32 tcp_stamp_us_delta(u64 t1, u64 t0)
 	return max_t(s64, t1 - t0, 0);
 }
 
+static inline u32 tcp_stamp32_us_delta(u32 t1, u32 t0)
+{
+	return max_t(s32, t1 - t0, 0);
+}
+
 /* provide the departure time in us unit */
 static inline u64 tcp_skb_timestamp_us(const struct sk_buff *skb)
 {
@@ -990,9 +1030,14 @@ struct tcp_skb_cb {
 			/* pkts S/ACKed so far upon tx of skb, incl retrans: */
 			__u32 delivered;
 			/* start of send pipeline phase */
-			u64 first_tx_mstamp;
+			u32 first_tx_mstamp;
 			/* when we reached the "delivered" count */
-			u64 delivered_mstamp;
+			u32 delivered_mstamp;
+#define TCPCB_IN_FLIGHT_BITS 20
+#define TCPCB_IN_FLIGHT_MAX ((1U << TCPCB_IN_FLIGHT_BITS) - 1)
+			u32 in_flight:20,   /* packets in flight at transmit */
+			    unused2:12;
+			u32 lost;	/* packets lost so far upon tx of skb */
 		} tx;   /* only used for outgoing skbs */
 		union {
 			struct inet_skb_parm	h4;
@@ -1106,6 +1151,8 @@ enum tcp_ca_event {
 	CA_EVENT_ECN_NO_CE,	/* ECT set, but not CE marked */
 	CA_EVENT_ECN_IS_CE,	/* received CE marked IP packet */
 };
+/* KMI-safe: keep enum tcp_ca_event unchanged for gendwarfksyms */
+#define CA_EVENT_TLP_RECOVERY ((enum tcp_ca_event)6)
 
 /* Information about inbound ACK, passed to cong_ops->in_ack_event() */
 enum tcp_ca_ack_event_flags {
@@ -1127,7 +1174,11 @@ enum tcp_ca_ack_event_flags {
 #define TCP_CONG_NON_RESTRICTED 0x1
 /* Requires ECN/ECT set on all packets */
 #define TCP_CONG_NEEDS_ECN	0x2
-#define TCP_CONG_MASK	(TCP_CONG_NON_RESTRICTED | TCP_CONG_NEEDS_ECN)
+/* Wants notification of CE events (CA_EVENT_ECN_IS_CE, CA_EVENT_ECN_NO_CE). */
+#define TCP_CONG_WANTS_CE_EVENTS	0x4
+#define TCP_CONG_MASK	(TCP_CONG_NON_RESTRICTED | \
+			 TCP_CONG_NEEDS_ECN | \
+			 TCP_CONG_WANTS_CE_EVENTS)
 
 union tcp_cc_info;
 
@@ -1163,6 +1214,27 @@ struct rate_sample {
 	bool is_retrans;	/* is sample from retransmission? */
 	bool is_ack_delayed;	/* is this (likely) a delayed ACK? */
 };
+
+/* KMI-safe BBRv3 extension wrapper around struct rate_sample */
+struct rate_sample_ext {
+	struct rate_sample rs;
+	u32  prior_lost;		/* tp->lost at "prior_mstamp" */
+	u32  tx_in_flight;		/* packets in flight at starting timestamp */
+	s32  lost;			/* number of packets lost over interval */
+	bool is_acking_tlp_retrans_seq; /* ACKed a TLP retransmit sequence? */
+	bool is_ece;			/* did this ACK have ECN marked? */
+};
+
+static inline struct rate_sample_ext *rate_sample_ext_from(struct rate_sample *rs)
+{
+	return container_of(rs, struct rate_sample_ext, rs);
+}
+
+static inline const struct rate_sample_ext *
+rate_sample_ext_from_const(const struct rate_sample *rs)
+{
+	return container_of(rs, struct rate_sample_ext, rs);
+}
 
 struct tcp_congestion_ops {
 /* fast path fields are put first to fill one cache line */
@@ -1252,6 +1324,14 @@ static inline char *tcp_ca_get_name_by_key(u32 key, char *buffer)
 }
 #endif
 
+static inline bool tcp_ca_wants_ce_events(const struct sock *sk)
+{
+	const struct inet_connection_sock *icsk = inet_csk(sk);
+
+	return icsk->icsk_ca_ops->flags & (TCP_CONG_NEEDS_ECN |
+					   TCP_CONG_WANTS_CE_EVENTS);
+}
+
 static inline bool tcp_ca_needs_ecn(const struct sock *sk)
 {
 	const struct inet_connection_sock *icsk = inet_csk(sk);
@@ -1271,12 +1351,53 @@ static inline void tcp_ca_event(struct sock *sk, const enum tcp_ca_event event)
 void tcp_set_ca_state(struct sock *sk, const u8 ca_state);
 
 /* From tcp_rate.c */
+void tcp_set_tx_in_flight(struct sock *sk, struct sk_buff *skb);
 void tcp_rate_skb_sent(struct sock *sk, struct sk_buff *skb);
 void tcp_rate_skb_delivered(struct sock *sk, struct sk_buff *skb,
 			    struct rate_sample *rs);
 void tcp_rate_gen(struct sock *sk, u32 delivered, u32 lost,
 		  bool is_sack_reneg, struct rate_sample *rs);
 void tcp_rate_check_app_limited(struct sock *sk);
+
+static inline bool tcp_skb_tx_in_flight_is_suspicious(u32 skb_pcount,
+						      u32 skb_sacked_flags,
+						      u32 tx_in_flight)
+{
+	return (skb_pcount > tx_in_flight) && !(skb_sacked_flags & TCPCB_LOST);
+}
+
+u32 tcp_tso_autosize(const struct sock *sk, unsigned int mss_now,
+		     int min_tso_segs);
+
+#if IS_BUILTIN(CONFIG_TCP_CONG_BBR)
+/*
+ * KMI-safe BBRv3 hooks: called directly instead of through new
+ * tcp_congestion_ops members. BBR is recognised by its ops pointer, not by a
+ * flag, so a BPF struct_ops CC can't get its icsk_ca_priv taken for BBR's.
+ */
+extern struct tcp_congestion_ops tcp_bbr_cong_ops;
+
+static inline bool tcp_ca_is_bbr3(const struct sock *sk)
+{
+	return inet_csk(sk)->icsk_ca_ops == &tcp_bbr_cong_ops;
+}
+
+u32 tcp_bbr_tso_segs(struct sock *sk, unsigned int mss_now);
+void tcp_bbr_skb_marked_lost(struct sock *sk, const struct sk_buff *skb);
+#else
+static inline bool tcp_ca_is_bbr3(const struct sock *sk)
+{
+	return false;
+}
+static inline u32 tcp_bbr_tso_segs(struct sock *sk, unsigned int mss_now)
+{
+	return 0;
+}
+static inline void tcp_bbr_skb_marked_lost(struct sock *sk,
+					   const struct sk_buff *skb)
+{
+}
+#endif
 
 static inline bool tcp_skb_sent_after(u64 t1, u64 t2, u32 seq1, u32 seq2)
 {

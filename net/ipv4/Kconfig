@@ -665,7 +665,7 @@ config TCP_CONG_CDG
 	    http://caia.swin.edu.au/cv/dahayes/content/networking2011-cdg-preprint.pdf
 
 config TCP_CONG_BBR
-	tristate "BBR TCP"
+	bool "BBR TCP"
 	default n
 	help
 

@@ -462,6 +462,13 @@ void tcp_ca_openreq_child(struct sock *sk, const struct dst_entry *dst)
 	u32 ca_key = dst_metric(dst, RTAX_CC_ALGO);
 	bool ca_got_dst = false;
 
+	/* BBR keeps a heap pointer in icsk_ca_priv: never share the
+	 * listener's with the child (it gets its own in bbr_init()) */
+	if (tcp_ca_is_bbr3(sk))
+		*(void **)inet_csk_ca(sk) = NULL;
+
+	tcp_set_ecn_low_from_dst(sk, dst);
+
 	if (ca_key != TCP_CA_UNSPEC) {
 		const struct tcp_congestion_ops *ca;
 
