@@ -9,6 +9,7 @@ zram-$(CONFIG_ZRAM_BACKEND_ZSTD)	+= backend_zstd.o
 zram-$(CONFIG_ZRAM_BACKEND_DEFLATE)	+= backend_deflate.o
 zram-$(CONFIG_ZRAM_BACKEND_842)		+= backend_842.o
 zram-$(CONFIG_ZRAM_ANDROID_IOCTL)	+= zram_ioctl.o
+zram-$(CONFIG_ZRAM_PRIVATE_ZSMALLOC)	+= zsmalloc_private.o
 zram-$(CONFIG_XRING_ZRAM_MEMCG)		+= zgroup.o ilist.o mctrl.o
 zram-$(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK) += zgroup_wb.o
 zram-$(CONFIG_XRING_ZRAM_XSWAPD)	+= xswapd.o

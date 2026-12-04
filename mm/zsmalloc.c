@@ -357,7 +357,7 @@ static void record_obj(unsigned long handle, unsigned long obj)
 
 /* zpool driver */
 
-#ifdef CONFIG_ZPOOL
+#if defined(CONFIG_ZPOOL) && !defined(ZSMALLOC_PRIVATE)
 
 static void *zs_zpool_create(const char *name, gfp_t gfp)
 {
@@ -432,7 +432,7 @@ static struct zpool_driver zs_zpool_driver = {
 };
 
 MODULE_ALIAS("zpool-zsmalloc");
-#endif /* CONFIG_ZPOOL */
+#endif /* CONFIG_ZPOOL && !ZSMALLOC_PRIVATE */
 
 /* per-cpu VM mapping areas for zspage accesses that cross page boundaries */
 static DEFINE_PER_CPU(struct mapping_area, zs_map_area) = {
@@ -540,7 +540,7 @@ static inline unsigned long class_stat_read(struct size_class *class, int type)
 
 #ifdef CONFIG_ZSMALLOC_STAT
 
-static void __init zs_stat_init(void)
+static void __init __maybe_unused zs_stat_init(void)
 {
 	if (!debugfs_initialized()) {
 		pr_warn("debugfs not available, stat dir not created\n");
@@ -550,7 +550,7 @@ static void __init zs_stat_init(void)
 	zs_stat_root = debugfs_create_dir("zsmalloc", NULL);
 }
 
-static void __exit zs_stat_exit(void)
+static void __exit __maybe_unused zs_stat_exit(void)
 {
 	debugfs_remove_recursive(zs_stat_root);
 }
@@ -641,11 +641,11 @@ static void zs_pool_stat_destroy(struct zs_pool *pool)
 }
 
 #else /* CONFIG_ZSMALLOC_STAT */
-static void __init zs_stat_init(void)
+static void __init __maybe_unused zs_stat_init(void)
 {
 }
 
-static void __exit zs_stat_exit(void)
+static void __exit __maybe_unused zs_stat_exit(void)
 {
 }
 
@@ -2282,6 +2282,34 @@ void zs_destroy_pool(struct zs_pool *pool)
 }
 EXPORT_SYMBOL_GPL(zs_destroy_pool);
 
+#ifdef ZSMALLOC_PRIVATE
+/*
+ * Private copy linked into another module (zram.ko, see
+ * drivers/block/zram/zsmalloc_private.c), next to a zsmalloc.ko that may
+ * already be loaded: that one owns CPUHP_MM_ZS_PREPARE and the zpool name,
+ * so take a dynamic hotplug state and leave zpool alone. The host module
+ * calls zs_private_init()/zs_private_exit().
+ */
+static enum cpuhp_state zs_cpuhp_state;
+
+int __init zs_private_init(void)
+{
+	int ret;
+
+	ret = cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "mm/zsmalloc-private:prepare",
+				zs_cpu_prepare, zs_cpu_dead);
+	if (ret < 0)
+		return ret;
+	zs_cpuhp_state = ret;
+	/* no debugfs stats: "zsmalloc" belongs to the other copy */
+	return 0;
+}
+
+void zs_private_exit(void)
+{
+	cpuhp_remove_state(zs_cpuhp_state);
+}
+#else /* !ZSMALLOC_PRIVATE */
 static int __init zs_init(void)
 {
 	int ret;
@@ -2319,3 +2347,4 @@ module_exit(zs_exit);
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_AUTHOR("Nitin Gupta <ngupta@vflare.org>");
 MODULE_DESCRIPTION("zsmalloc memory allocator");
+#endif /* ZSMALLOC_PRIVATE */

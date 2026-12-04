@@ -2,7 +2,7 @@
 config ZRAM
 	tristate "Compressed RAM block device support"
 	depends on BLOCK && SYSFS && MMU
-	select ZSMALLOC
+	select ZSMALLOC if !ZRAM_PRIVATE_ZSMALLOC
 	help
 	  Creates virtual block devices called /dev/zramX (X = 0, 1, ...).
 	  Pages written to these disks are compressed and stored in memory
@@ -145,6 +145,19 @@ config ZRAM_MULTI_COMP
 	  re-compress pages using a potentially slower but more effective
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
+
+config ZRAM_PRIVATE_ZSMALLOC
+	bool "Build a private zsmalloc into zram"
+	depends on ZRAM
+	help
+	  Link mm/zsmalloc.c into zram.ko with nothing exported, like
+	  X-Ring's xr_zram.ko, instead of using the zsmalloc.ko module. zram
+	  then loads next to a vendor zsmalloc.ko with a different ABI (on
+	  Xiaomi SM8850 its zs_malloc takes an extra argument), which other
+	  vendor modules such as node_cache.ko keep using. The private copy
+	  uses a dynamic CPU hotplug state and registers no zpool driver.
+
+	  If unsure, say N.
 
 config XRING_ZRAM_MEMCG
 	bool

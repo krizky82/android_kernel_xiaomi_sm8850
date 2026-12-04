@@ -4088,7 +4088,7 @@ static void destroy_devices(void)
 	cpuhp_remove_multi_state(CPUHP_ZCOMP_PREPARE);
 }
 
-static int __init zram_init(void)
+static int __init __zram_init(void)
 {
 	struct zram_table_entry zram_te;
 	int ret;
@@ -4139,6 +4139,26 @@ out_error:
 	return ret;
 }
 
+static int __init zram_init(void)
+{
+	int ret;
+
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	/* before anything can create a pool */
+	ret = zs_private_init();
+	if (ret) {
+		pr_err("private zsmalloc init failed: %d\n", ret);
+		return ret;
+	}
+#endif
+	ret = __zram_init();
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	if (ret)
+		zs_private_exit();
+#endif
+	return ret;
+}
+
 static void __exit zram_exit(void)
 {
 #ifdef CONFIG_XRING_ZRAM_MEMCG
@@ -4146,6 +4166,10 @@ static void __exit zram_exit(void)
 		zram_xring_exit();
 #endif
 	destroy_devices();
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+	/* every pool is gone with the devices */
+	zs_private_exit();
+#endif
 }
 
 module_init(zram_init);

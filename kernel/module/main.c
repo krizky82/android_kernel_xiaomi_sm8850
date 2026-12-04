@@ -3286,6 +3286,19 @@ static int early_mod_check(struct load_info *info, int flags)
 	int err;
 
 	/*
+	 * When zram is built into vmlinux, vendor_modprobe.sh still probes
+	 * zram.ko as the first entry in modules.load. Return -EEXIST before
+	 * symbol verification so Android libmodprobe treats it as already
+	 * loaded (success) instead of failing with -ENOEXEC on duplicate
+	 * symbols and aborting vendor module loading.
+	 */
+	if (IS_BUILTIN(CONFIG_ZRAM) && strcmp(info->name, "zram") == 0) {
+		pr_info("Module %s is built-in, skipping external load\n",
+			info->name);
+		return -EEXIST;
+	}
+
+	/*
 	 * Now that we know we have the correct module name, check
 	 * if it's blacklisted.
 	 */

@@ -73,7 +73,7 @@ struct smart_cache_info {
 static struct smart_cache_info sci;
 
 /* HACK: copy from memcontrol.c */
-void folio_putback_lru(struct folio *folio)
+static void folio_putback_lru(struct folio *folio)
 {
 	folio_add_lru(folio);
 	folio_put(folio);		/* drop ref from isolate */

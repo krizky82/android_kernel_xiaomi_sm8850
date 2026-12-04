@@ -19,6 +19,12 @@
 #include <linux/zsmalloc.h>
 #include <linux/crypto.h>
 
+#ifdef CONFIG_ZRAM_PRIVATE_ZSMALLOC
+/* zsmalloc_private.c: mm/zsmalloc.c built into zram.ko, nothing exported */
+int zs_private_init(void);
+void zs_private_exit(void);
+#endif
+
 #if IS_ENABLED(CONFIG_ZRAM_ANDROID_IOCTL)
 #include <linux/xarray.h>
 #endif
