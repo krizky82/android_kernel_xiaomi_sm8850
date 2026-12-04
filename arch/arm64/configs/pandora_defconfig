@@ -1,5 +1,5 @@
 # CONFIG_WERROR is not set
-CONFIG_LOCALVERSION="-android16-Kokuban-BakaSU-susfs-nomount-4k"
+CONFIG_LOCALVERSION="-android16-Arunika-BakaSU-susfs-nomount-4k"
 # CONFIG_LOCALVERSION_AUTO is not set
 CONFIG_AUDIT=y
 CONFIG_TIME_KUNIT_TEST=m
