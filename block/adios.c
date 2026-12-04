@@ -32,7 +32,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg6"
+#define ADIOS_VERSION "3.3.0+fg8"
 
 /* Android / HyperOS I/O levels (Arunika, "+fg"):
  *
@@ -172,13 +172,17 @@ static u64 default_batch_order = 0;
 static const s32 default_level_shift_us[ADIOS_LEVELS] =
 	{ -4000, -2000, 0, 2000, 6000 };
 static const u8 default_level_depth_pct[ADIOS_LEVELS] =
-	{ 100, 100, 100, 75, 50 };
+	{ 100, 100, 100, 12, 6 };
 static const int default_inherit_nice = -4;
 // fg3: urgent (level 0-1) sync reads skip the batch queues ...
 static const u8  default_fg_bypass = 1;
 // ... but at most this many in a row before one batch request goes
 static const u32 default_fg_bypass_burst = 8;
 #define ADIOS_FG_BYPASS_BURST_MAX 1024
+// fg7: only throttle background/write depth while foreground sync reads are
+// active within this window (ms); 0 = always throttle (legacy static caps)
+static const u32 default_fg_active_window_ms = 50;
+#define ADIOS_FG_ACTIVE_WINDOW_MAX_MS 5000
 // fg3.3: writes and async I/O may hold at most this share of the
 // scheduler tags, so reads always find a free one (upstream: 100%)
 static const u8  default_async_depth_pct = 75;
@@ -340,6 +344,8 @@ struct adios_data {
 	u8  fg_bypass;
 	u32 fg_bypass_burst;
 	atomic64_t fg_bypassed;
+	unsigned long fg_last_jiffies;	// fg7: last level 0-1 sync read
+	u32 fg_active_window_ms;	// fg7: hysteresis window (0 = always limit)
 
 	// fg3: last completion on the device (any CPU), 0 = queue went idle
 	atomic64_t last_completed_ns;
@@ -1040,7 +1046,7 @@ static int adios_map_lookup(const struct adios_level_map *m, const char *name) {
 	if (!m || !name || !*name)
 		return -1;
 	for (i = 0; i < m->nr; i++)
-		if (!strcmp(m->e[i].name, name))
+		if (m->e[i].name[0] == name[0] && !strcmp(m->e[i].name, name))
 			return m->e[i].level;
 	return -1;
 }
@@ -1188,17 +1194,17 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
 
 	rcu_read_lock();
 	m = rcu_dereference(ad->level_map);
-#ifdef CONFIG_CPUSETS
-	l = adios_map_lookup(m, adios_css_name(task_css(current, cpuset_cgrp_id)));
-	if (l >= 0)
-		level = l;
-#endif
+	l = -1;
 #ifdef CONFIG_BLK_CGROUP
 	/* HyperOS' explicit I/O decisions (blkio groups) win over the cpuset */
 	l = adios_map_lookup(m, adios_css_name(task_css(current, io_cgrp_id)));
+#endif
+#ifdef CONFIG_CPUSETS
+	if (l < 0)
+		l = adios_map_lookup(m, adios_css_name(task_css(current, cpuset_cgrp_id)));
+#endif
 	if (l >= 0)
 		level = l;
-#endif
 	rcu_read_unlock();
 
 	/* fg4: HyperOS QoS, including what xr_qi inherited through binder,
@@ -1230,42 +1236,41 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
 	return level;
 }
 
-/*
- * 6.6 sbitmap takes shallow_depth per word (ADIOS upstream targets 6.12+,
- * where it is queue-wide): convert a queue-wide depth, as 6.6's
- * mq-deadline dd_to_word_depth() did.
- */
-static unsigned int adios_word_depth(struct blk_mq_hw_ctx *hctx,
-		unsigned int qdepth) {
-	struct sbitmap_queue *bt = &hctx->sched_tags->bitmap_tags;
-	const unsigned int nrr = hctx->queue->nr_requests;
+static inline bool adios_fg_active(struct adios_data *ad) {
+	u32 win = READ_ONCE(ad->fg_active_window_ms);
 
-	return max(1U, ((qdepth << bt->sb.shift) + nrr - 1) / nrr);
+	if (!win)
+		return true;
+	return time_before(jiffies,
+			   READ_ONCE(ad->fg_last_jiffies) + msecs_to_jiffies(win));
 }
 
 /*
- * Limit request allocation: asynchronous and write requests to async_depth
- * (synchronous reads are exempt), and every request of a low level to its
- * level_depth_pct share of the scheduler tags.
+ * Limit request allocation: when foreground (level 0-1) sync reads are active,
+ * cap asynchronous/write requests to async_depth and low levels to their
+ * level_depth_pct share. Sync reads and idle background writes return
+ * immediately without paying for cgroup/QoS lookup (adios_prepare_request()
+ * records fg_last_jiffies when it classifies the request).
+ * On Linux 6.12+, data->shallow_depth is queue-wide (scaled in lib/sbitmap.c).
  */
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	struct adios_data *ad = data->q->elevator->elevator_data;
 	const unsigned int nrr = data->q->nr_requests;
 	unsigned int depth = nrr;
-	u8 level = adios_current_level(ad, get_current_ioprio(), opf, false);
-	u8 pct = READ_ONCE(ad->level_depth_pct[level]);
+	u8 level, pct;
 
+	if ((op_is_sync(opf) && !op_is_write(opf)) || !adios_fg_active(ad))
+		return;
+
+	level = adios_current_level(ad, get_current_ioprio(), opf, false);
+	pct = READ_ONCE(ad->level_depth_pct[level]);
 	if (pct < 100)
 		depth = max(1U, nrr * pct / 100);
-	/* fg3.4: derive the write/async limit from the current nr_requests;
-	 * 6.6 calls ->depth_updated() before storing a new nr_requests, so a
-	 * cached value can be based on the old one */
-	if (!(op_is_sync(opf) && !op_is_write(opf)))
-		depth = min(depth, max(1U, nrr *
-				READ_ONCE(ad->async_depth_pct) / 100));
+	depth = min(depth, max(1U, nrr *
+			READ_ONCE(ad->async_depth_pct) / 100));
 
 	if (depth < nrr)
-		data->shallow_depth = adios_word_depth(data->hctx, depth);
+		data->shallow_depth = depth;
 }
 
 // The number of requests in the queue was notified from the block layer
@@ -1625,6 +1630,9 @@ static void adios_prepare_request(struct request *rq) {
 	 */
 	rd->level = adios_current_level(ad,
 			IOPRIO_PRIO_VALUE(IOPRIO_CLASS_NONE, 0), rq->cmd_flags, true);
+	if (rd->level <= 1 && op_is_sync(rq->cmd_flags) &&
+	    !op_is_write(rq->cmd_flags))
+		WRITE_ONCE(ad->fg_last_jiffies, jiffies);
 	rq->elv.priv[0] = rd;
 }
 
@@ -1732,11 +1740,20 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		rcu_read_unlock();
 
 		// Check batch size and total predicted latency
-		if (count && (!has_base ||
-				ad->batch_count[page][optype] >= ad->batch_limit[optype] ||
-				(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
-			stop = true;
-			break;
+		{
+			u32 blim = ad->batch_limit[optype];
+
+			if (optype == ADIOS_WRITE &&
+			    READ_ONCE(ad->fg_active_window_ms) &&
+			    adios_fg_active(ad))
+				blim = min(blim, 4U);
+
+			if (count && (!has_base ||
+					ad->batch_count[page][optype] >= blim ||
+					(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
+				stop = true;
+				break;
+			}
 		}
 
 		if (update_bias) {
@@ -2247,6 +2264,8 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->fg_bypass = default_fg_bypass;
 	ad->fg_bypass_burst = default_fg_bypass_burst;
 	ad->fg_streak = 0;
+	ad->fg_active_window_ms = default_fg_active_window_ms;
+	ad->fg_last_jiffies = jiffies - msecs_to_jiffies(1000);
 	ad->async_depth_pct = default_async_depth_pct;	/* before init_hctx */
 	ad->xr_get_qos = NULL;		/* looked up on first use */
 	spin_lock_init(&ad->xr_lock);
@@ -2780,6 +2799,23 @@ static ssize_t adios_fg_bypass_burst_store(
 	return count;
 }
 
+static ssize_t adios_fg_active_window_ms_show(
+		struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%u\n", READ_ONCE(ad->fg_active_window_ms));
+}
+
+static ssize_t adios_fg_active_window_ms_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned int v;
+
+	if (kstrtouint(page, 10, &v) || v > ADIOS_FG_ACTIVE_WINDOW_MAX_MS)
+		return -EINVAL;
+	WRITE_ONCE(ad->fg_active_window_ms, v);
+	return count;
+}
+
 // fg3.3: share of scheduler tags writes/async may hold (1..100)
 static ssize_t adios_async_depth_pct_show(struct elevator_queue *e, char *page) {
 	struct adios_data *ad = e->elevator_data;
@@ -2927,6 +2963,7 @@ static struct elv_fs_entry adios_sched_attrs[] = {
 	AD_ATTR_RW(level_stats),
 	AD_ATTR_RW(fg_bypass),
 	AD_ATTR_RW(fg_bypass_burst),
+	AD_ATTR_RW(fg_active_window_ms),
 	AD_ATTR_RW(async_depth_pct),
 	AD_ATTR_RO(async_depth),
 	AD_ATTR_RW(xr_qi),
