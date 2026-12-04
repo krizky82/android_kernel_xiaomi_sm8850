@@ -457,9 +457,126 @@ _output_error:
 	return (int) (-(((const char *)ip) - src)) - 1;
 }
 
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS) && !defined(STATIC)
+#include <linux/moduleparam.h>
+#include <linux/percpu.h>
+#include <linux/sysfs.h>
+#include <asm/cputype.h>
+#include <asm/neon.h>
+#include <asm/simd.h>
+
+/*
+ * Arunika: NEON fast path for LZ4_decompress_safe() (Huawei's lz4armv8).
+ * The assembly decodes sequences only while both pointers stay
+ * LZ4_ARM64_MARGIN bytes inside the buffers (its wide copies overshoot by
+ * less than that) and rejects offsets before dest; the C decoder below then
+ * finishes the block with its usual checks, back-references still bounded
+ * by the original dest. zram, crypto lz4 and erofs all come through here.
+ * On by default; /sys/module/lz4_decompress/parameters/accel (or
+ * lz4_decompress.accel=0 on the command line) turns it off, accel_bytes
+ * counts the output the assembly produced. Before the CPU features are
+ * final (may_use_simd() would warn) blocks go to the C decoder.
+ */
+int _lz4_decompress_asm(uint8_t **dst_ptr, uint8_t *dst_begin,
+			uint8_t *dst_end, const uint8_t **src_ptr,
+			const uint8_t *src_end);
+int _lz4_decompress_asm_noprfm(uint8_t **dst_ptr, uint8_t *dst_begin,
+			       uint8_t *dst_end, const uint8_t **src_ptr,
+			       const uint8_t *src_end);
+
+#define LZ4_ARM64_MARGIN	128
+/*
+ * The assembly adds long literal/match lengths to the pointers without a
+ * carry check; bounded sizes keep them far from wrapping (kernel callers
+ * use at most a few MiB: zram pages, erofs pclusters, initramfs chunks).
+ */
+#define LZ4_ARM64_MAX		(16 << 20)
+
+static bool lz4_accel __read_mostly = true;
+module_param_named(accel, lz4_accel, bool, 0644);
+
+static DEFINE_PER_CPU(unsigned long, lz4_accel_bytes);
+
+static int lz4_accel_bytes_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned long sum = 0;
+	int cpu;
+
+	for_each_possible_cpu(cpu)
+		sum += READ_ONCE(per_cpu(lz4_accel_bytes, cpu));
+	return sysfs_emit(buf, "%lu\n", sum);
+}
+
+static const struct kernel_param_ops lz4_accel_bytes_ops = {
+	.get = lz4_accel_bytes_get,
+};
+module_param_cb(accel_bytes, &lz4_accel_bytes_ops, NULL, 0444);
+
+static int LZ4_decompress_safe_arm64(const char *source, char *dest,
+				     int compressedSize, int maxDecompressedSize)
+{
+	uint8_t *op = (uint8_t *)dest;
+	const uint8_t *ip = (const uint8_t *)source;
+	uint8_t *oend = op + maxDecompressedSize - LZ4_ARM64_MARGIN;
+	const uint8_t *iend = ip + compressedSize - LZ4_ARM64_MARGIN;
+	int ret, done;
+
+	kernel_neon_begin();
+	/* Cortex-A53 is slower with the store prefetches */
+	if (read_cpuid_part_number() == ARM_CPU_PART_CORTEX_A53)
+		ret = _lz4_decompress_asm_noprfm(&op, (uint8_t *)dest, oend,
+						 &ip, iend);
+	else
+		ret = _lz4_decompress_asm(&op, (uint8_t *)dest, oend, &ip, iend);
+	kernel_neon_end();
+	if (ret)
+		goto slow;
+
+	done = op - (uint8_t *)dest;
+	this_cpu_add(lz4_accel_bytes, done);
+
+	ret = LZ4_decompress_generic((const char *)ip, (char *)op,
+				     compressedSize - (int)(ip - (const uint8_t *)source),
+				     maxDecompressedSize - done,
+				     endOnInputSize, decode_full_block,
+				     noDict, (BYTE *)dest, NULL, 0);
+	if (ret >= 0)
+		return done + ret;
+slow:
+	/*
+	 * Malformed input: decode again in C so the result (error position,
+	 * partial output) is exactly what callers got without the fast path.
+	 */
+	return LZ4_decompress_generic(source, dest, compressedSize,
+				      maxDecompressedSize, endOnInputSize,
+				      decode_full_block, noDict, (BYTE *)dest,
+				      NULL, 0);
+}
+#endif
+
 int LZ4_decompress_safe(const char *source, char *dest,
 	int compressedSize, int maxDecompressedSize)
 {
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON) && IS_BUILTIN(CONFIG_LZ4_DECOMPRESS) && !defined(STATIC)
+	/*
+	 * Not for overlapping buffers: erofs decompresses in place with a
+	 * margin of (srcsize >> 8) + 32 bytes, which the C decoder's short
+	 * overshoot respects but the assembly's 32-byte copies (up to 63
+	 * bytes past the output position) do not, and the C retry after an
+	 * error would then work on clobbered input.
+	 */
+	if (READ_ONCE(lz4_accel) &&
+	    compressedSize > LZ4_ARM64_MARGIN &&
+	    maxDecompressedSize > LZ4_ARM64_MARGIN &&
+	    compressedSize <= LZ4_ARM64_MAX &&
+	    maxDecompressedSize <= LZ4_ARM64_MAX &&
+	    (source >= dest + maxDecompressedSize ||
+	     source + compressedSize <= dest) &&
+	    system_capabilities_finalized() && system_supports_fpsimd() &&
+	    may_use_simd())
+		return LZ4_decompress_safe_arm64(source, dest, compressedSize,
+						 maxDecompressedSize);
+#endif
 	return LZ4_decompress_generic(source, dest,
 				      compressedSize, maxDecompressedSize,
 				      endOnInputSize, decode_full_block,

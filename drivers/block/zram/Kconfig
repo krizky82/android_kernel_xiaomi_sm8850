@@ -146,6 +146,60 @@ config ZRAM_MULTI_COMP
 	  compression algorithm. Note, that IDLE page recompression
 	  requires ZRAM_TRACK_ENTRY_ACTIME.
 
+config XRING_ZRAM_MEMCG
+	bool
+	depends on ZRAM && MEMCG
+
+config XRING_ZRAM_MCTRL
+	bool "Per-memcg zram tracking and control (X-Ring zgroup/mctrl)"
+	depends on ZRAM && MEMCG
+	select XRING_ZRAM_MEMCG
+	help
+	  Track which memory cgroup every object stored in zram belongs to
+	  (/sys/block/zramX/zgroup_enable) and provide the memory.mctrl.*
+	  memcg v1 control files on top of it. Ported from the X-Ring
+	  (Xiaomi) zram extensions so that Xiaomi's memory services keep
+	  working with this zram.
+
+	  If unsure, say N.
+
+config XRING_ZRAM_XSWAPD
+	bool "xswapd per-memcg zram reclaim daemon"
+	depends on XRING_ZRAM_MCTRL
+	help
+	  Per-node xswapd threads that reclaim anonymous memory into zram
+	  per memory cgroup, with memory.xswapd.* control files.
+
+	  If unsure, say N.
+
+config XRING_SMART_CACHE
+	bool "Smart Cache"
+	depends on XRING_ZRAM_MCTRL
+	help
+	  Smart Cache is a file cache management feature. It determines the
+	  appropriate reclaim strategy based on the file level
+	  (/sys/kernel/smart_cache).
+
+	  If unsure, say N.
+
+config XRING_ZRAM_MEMCG_WRITEBACK
+	bool "Write back zram objects to a backing device by memory cgroup"
+	depends on XRING_ZRAM_XSWAPD
+	help
+	  X-Ring zgroup writeback: xswapd writes the zram objects of a memory
+	  cgroup, in extents, to a backing device configured through
+	  ZRAM_IOC_SET_BDEV on /dev/zram-control, and reads them back on
+	  fault.
+
+	  If unsure, say N.
+
+config XRING_ZRAM_MEMCG_DEBUG
+	bool "Debug checks for the X-Ring zgroup code"
+	depends on XRING_ZRAM_MEMCG
+	help
+	  Turn the internal consistency checks of the zgroup code into
+	  BUG_ON()s. Say N.
+
 config ZRAM_ANDROID_IOCTL
        bool "zram ioctl interface for Android"
        depends on ZRAM_WRITEBACK

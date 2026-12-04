@@ -59,6 +59,11 @@ enum zram_pageflags {
 	ZRAM_COMP_PRIORITY_BIT1, /* First bit of comp priority index */
 	ZRAM_COMP_PRIORITY_BIT2, /* Second bit of comp priority index */
 
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	ZRAM_GROUP_WB,		/* object written back to the zgroup bdev */
+	ZRAM_GROUP_FAULT,	/* object being read back from the zgroup bdev */
+#endif
+
 	__NR_ZRAM_PAGEFLAGS,
 };
 
@@ -148,9 +153,92 @@ struct zram {
 	struct dentry *debugfs_dir;
 #endif
 	atomic_t pp_in_progress;
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+	/* X-Ring zgroup: per-memcg tracking of stored objects */
+	bool zgroup_enable;
+	/* published with smp_store_release() once fully set up */
+	struct zram_group *zgroup;
+#ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
+	struct zgroup_bdev *zgroup_bdev;
+#endif
+#endif
 };
 
 bool init_done(struct zram *zram);
+
+/*
+ * Slot accessors, shared with the X-Ring zgroup code (zgroup*.c, xswapd.c).
+ * Flag and size updates require the slot lock.
+ */
+static inline int zram_slot_trylock(struct zram *zram, u32 index)
+{
+	return spin_trylock(&zram->table[index].lock);
+}
+
+static inline void zram_slot_lock(struct zram *zram, u32 index)
+{
+	spin_lock(&zram->table[index].lock);
+}
+
+static inline void zram_slot_unlock(struct zram *zram, u32 index)
+{
+	spin_unlock(&zram->table[index].lock);
+}
+
+static inline unsigned long zram_get_handle(struct zram *zram, u32 index)
+{
+	return zram->table[index].handle;
+}
+
+static inline void zram_set_handle(struct zram *zram, u32 index,
+				   unsigned long handle)
+{
+	zram->table[index].handle = handle;
+}
+
+static inline bool zram_test_flag(struct zram *zram, u32 index,
+				  enum zram_pageflags flag)
+{
+	return zram->table[index].flags & BIT(flag);
+}
+
+static inline void zram_set_flag(struct zram *zram, u32 index,
+				 enum zram_pageflags flag)
+{
+	zram->table[index].flags |= BIT(flag);
+}
+
+static inline void zram_clear_flag(struct zram *zram, u32 index,
+				   enum zram_pageflags flag)
+{
+	zram->table[index].flags &= ~BIT(flag);
+}
+
+static inline size_t zram_get_obj_size(struct zram *zram, u32 index)
+{
+	return zram->table[index].flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
+}
+
+static inline void zram_set_obj_size(struct zram *zram, u32 index, size_t size)
+{
+	unsigned long flags = zram->table[index].flags >> ZRAM_FLAG_SHIFT;
+
+	zram->table[index].flags = (flags << ZRAM_FLAG_SHIFT) | size;
+}
+
+#ifdef CONFIG_XRING_ZRAM_MEMCG
+/*
+ * memcg id of the object in a slot, 0 when not tracked. The ids live in the
+ * zram_group, so every access goes through the published zram->zgroup.
+ * Slot lock held.
+ */
+unsigned short zram_get_memcg_id(struct zram *zram, u32 index);
+void zram_set_memcg_id(struct zram *zram, u32 index, unsigned short id);
+
+/* zram_drv.c state used by the zgroup ioctls */
+extern struct idr zram_index_idr;
+extern struct mutex zram_index_mutex;
+#endif
 
 #if defined CONFIG_ZRAM_WRITEBACK || defined CONFIG_ZRAM_MULTI_COMP
 
