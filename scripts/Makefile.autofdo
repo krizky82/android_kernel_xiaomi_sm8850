@@ -12,8 +12,14 @@ endif
 
 ifdef CLANG_AUTOFDO_PROFILE
   CFLAGS_AUTOFDO_CLANG += -fprofile-sample-use=$(CLANG_AUTOFDO_PROFILE) -ffunction-sections
+  # Clang 21+ enables Profi (flow-based profile inference) by default for
+  # sample profiles. With FS discriminators it makes LLVM 22 loop forever on
+  # kernel/sched/fair.c and mm/filemap.c, and upstream (Linux 7.4) found it
+  # can also slow the resulting kernel, so turn it off.
+  CFLAGS_AUTOFDO_CLANG += -mllvm -sample-profile-use-profi=false
   CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions
   RUSTFLAGS_AUTOFDO_CLANG += -Zprofile-sample-use=$(CLANG_AUTOFDO_PROFILE) -Zfunction-sections=y
+  RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-sample-profile-use-profi=false
   RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions
 endif
 
