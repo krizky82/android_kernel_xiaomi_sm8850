@@ -20,6 +20,14 @@ config ZRAM_BACKEND_LZ4
 	select LZ4_COMPRESS
 	select LZ4_DECOMPRESS
 
+config ZRAM_BACKEND_LZ4KD
+	bool "lz4kd compression support"
+	depends on ZRAM
+	help
+	  Huawei's LZ4KD, vendored under drivers/block/zram/lz4kd. Handles
+	  pages of up to 4KB only. Selectable through comp_algorithm or as
+	  the default compressor.
+
 config ZRAM_BACKEND_LZ4HC
 	bool "lz4hc compression support"
 	depends on ZRAM
@@ -90,6 +98,10 @@ config ZRAM_DEF_COMP_842
 	bool "842"
 	depends on ZRAM_BACKEND_842
 
+config ZRAM_DEF_COMP_LZ4KD
+	bool "lz4kd"
+	depends on ZRAM_BACKEND_LZ4KD
+
 endchoice
 
 config ZRAM_DEF_COMP
@@ -102,6 +114,7 @@ config ZRAM_DEF_COMP
 	default "zstd" if ZRAM_DEF_COMP_ZSTD
 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
 	default "842" if ZRAM_DEF_COMP_842
+	default "lz4kd" if ZRAM_DEF_COMP_LZ4KD
 	default "unset-value"
 
 config ZRAM_WRITEBACK
