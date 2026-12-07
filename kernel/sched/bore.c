@@ -369,12 +369,13 @@ void __init sched_init_bore(void) {
 }
 
 static void readjust_all_task_weights(void) {
-	struct task_struct *task;
+	struct task_struct *process, *task;
 	struct rq *rq;
 	struct rq_flags rf;
 
 	scoped_guard(write_lock_irq, &tasklist_lock)
-	for_each_process(task) {
+	/* every thread carries its own penalised weight, not just leaders */
+	for_each_process_thread(process, task) {
 		if (!task_is_bore_eligible(task)) continue;
 		rq = task_rq_lock(task, &rf);
 		update_rq_clock(rq);

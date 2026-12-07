@@ -9206,11 +9206,6 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	cse_is_idle = se_is_idle(se);
 	pse_is_idle = se_is_idle(pse);
 
-#ifdef CONFIG_SCHED_BORE
-	if (do_preempt_weight(cfs_rq, pse, se))
-		cancel_protect_slice(se);
-#endif
-
 	/*
 	 * Preempt an idle entity in favor of a non-idle entity (and don't preempt
 	 * in the inverse case).
@@ -9246,6 +9241,12 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	 * current's slice protection in order to allow preemption.
 	 */
 	do_preempt_short = sched_feat(PREEMPT_SHORT) && (pse->slice < se->slice);
+
+#ifdef CONFIG_SCHED_BORE
+	/* only for wakers that may preempt: after the idle/batch checks */
+	if (do_preempt_weight(cfs_rq, pse, se))
+		cancel_protect_slice(se);
+#endif
 
 	/*
 	 * If @p has become the most eligible task, force preemption.
