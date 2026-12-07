@@ -66,6 +66,11 @@ static unsigned int recomp_idle_interval = 3600;	/* seconds, 0 = off */
 module_param_cb(recomp_idle_interval, &recompd_param_ops, &recomp_idle_interval, 0644);
 MODULE_PARM_DESC(recomp_idle_interval, "Seconds between idle-page recompression passes (0 = off)");
 
+/* a non-zero value also discards any recompressed result of this size or more */
+static unsigned int recomp_threshold;			/* bytes, 0 = no limit */
+module_param_cb(recomp_threshold, &recompd_param_ops, &recomp_threshold, 0644);
+MODULE_PARM_DESC(recomp_threshold, "Recompress only objects of at least this many bytes and keep only results below it (0 = no limit)");
+
 /*
  * Counters, read through /sys/module/zram/parameters/recomp_stats. Only the
  * thread writes them; a reader may see them mid-update.
@@ -129,7 +134,7 @@ static void recompd_frozen_pass(unsigned int ticks)
 {
 	struct mem_cgroup *memcg = NULL;
 
-	/* a full walk every time: mem_cgroup_iter_break() is not exported */
+	/* as a module, always walk to the end: mem_cgroup_iter_break() is not exported */
 	while ((memcg = mem_cgroup_iter(NULL, memcg, NULL))) {
 		struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 		u64 csw;
@@ -139,9 +144,15 @@ static void recompd_frozen_pass(unsigned int ticks)
 		if (!mctrl || mem_cgroup_is_root(memcg) ||
 		    !mem_cgroup_online(memcg))
 			continue;
-		/* stopping or suspending: finish the walk, keep the state */
-		if (kthread_should_stop() || freezing(current))
+		/* stopping or suspending: stop early when built-in, else finish walk */
+		if (kthread_should_stop() || freezing(current)) {
+#ifndef MODULE
+			mem_cgroup_iter_break(NULL, memcg);
+			break;
+#else
 			continue;
+#endif
+		}
 
 		if (!zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_PAGES) ||
 		    !recompd_memcg_frozen(memcg, &csw)) {
@@ -162,7 +173,7 @@ static void recompd_frozen_pass(unsigned int ticks)
 
 		/* @ticks full intervals without running: recompress once */
 		if (mctrl->recomp_frozen_ticks > ticks && !mctrl->recomp_done) {
-			ret = zgroup_memcg_recompress(memcg, 0);
+			ret = zgroup_memcg_recompress(memcg, READ_ONCE(recomp_threshold));
 			WRITE_ONCE(recompd_stats.f_attempts, recompd_stats.f_attempts + 1);
 			WRITE_ONCE(recompd_stats.f_last, ret);
 			if (ret >= 0)
@@ -253,14 +264,14 @@ static int recompd_fn(void *unused)
 			int ret = zram_recompd_idle_pass(true);
 
 			WRITE_ONCE(recompd_stats.i_passes, recompd_stats.i_passes + 1);
-			if (ret == -EAGAIN)
+			if (ret == -EAGAIN || ret == -ENOMEM)
 				WRITE_ONCE(recompd_stats.i_busy, recompd_stats.i_busy + 1);
 			else if (ret == -EINTR)
 				WRITE_ONCE(recompd_stats.i_intr, recompd_stats.i_intr + 1);
 
 			/* busy, or cut short by suspend/stop: retry soon */
 			next_idle = jiffies + (unsigned long)
-				((ret == -EAGAIN || ret == -EINTR) ?
+				((ret == -EAGAIN || ret == -EINTR || ret == -ENOMEM) ?
 				 min(ii, (unsigned int)RECOMPD_BUSY_RETRY) : ii) * HZ;
 		}
 	}

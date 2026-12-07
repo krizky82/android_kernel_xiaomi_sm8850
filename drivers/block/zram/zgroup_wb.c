@@ -265,7 +265,8 @@ static int zgroup_crypt_page(struct crypto_skcipher *tfm,
 	int ret;
 
 	memset(&iv, 0, sizeof(iv));
-	iv.index = cpu_to_le64(sp->index);
+	/* Arunika: the device sector is the same for write and read and unique */
+	iv.index = cpu_to_le64(sector);
 
 	req = skcipher_request_alloc(tfm, GFP_NOIO);
 	if (!req) {
