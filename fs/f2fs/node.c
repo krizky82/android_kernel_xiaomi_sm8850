@@ -3184,7 +3184,8 @@ int f2fs_flush_nat_entries(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 	struct f2fs_journal *journal = curseg->journal;
 	struct nat_entry_set *setvec[NAT_VEC_SIZE];
 	struct nat_entry_set *set, *tmp;
-	unsigned int found;
+	unsigned int found, entry_count = 0;
+	struct blk_plug plug;
 	nid_t set_idx = 0;
 	LIST_HEAD(sets);
 	int err = 0;
@@ -3223,6 +3224,23 @@ int f2fs_flush_nat_entries(struct f2fs_sb_info *sbi, struct cp_control *cpc)
 			__adjust_nat_entry_set(setvec[idx], &sets,
 						MAX_NAT_JENTRIES(journal));
 	}
+
+	/*
+	 * Readahead the current NAT block to prevent read requests from
+	 * being issued and waited on one by one.
+	 */
+	blk_start_plug(&plug);
+	list_for_each_entry(set, &sets, set_list) {
+		/* a set that goes to the journal needs no NAT block */
+		if (!enabled_nat_bits(sbi, cpc) &&
+		    __has_cursum_space(journal, entry_count + set->entry_cnt,
+				       NAT_JOURNAL)) {
+			entry_count += set->entry_cnt;
+			continue;
+		}
+		f2fs_ra_meta_pages(sbi, set->set, 1, META_NAT, true);
+	}
+	blk_finish_plug(&plug);
 
 	/* flush dirty nats in nat entry set */
 	list_for_each_entry_safe(set, tmp, &sets, set_list) {
