@@ -913,12 +913,18 @@ static enum lru_status inode_lru_isolate(struct list_head *item,
 	 * sync, or the last page cache deletion will requeue them.
 	 */
 	if (atomic_read(&inode->i_count) ||
-	    (inode->i_state & ~I_REFERENCED) ||
+	    (inode->i_state & ~(I_REFERENCED | I_SMART_CACHE)) ||
 	    !mapping_shrinkable(&inode->i_data)) {
 		list_lru_isolate(lru, &inode->i_lru);
 		spin_unlock(&inode->i_lock);
 		this_cpu_dec(nr_unused);
 		return LRU_REMOVED;
+	}
+
+	/* keep a tagged inode (and its tag) cached, reclaimable once untagged */
+	if (inode->i_state & I_SMART_CACHE) {
+		spin_unlock(&inode->i_lock);
+		return LRU_ROTATE;
 	}
 
 	/* Recently referenced inodes get one more pass */

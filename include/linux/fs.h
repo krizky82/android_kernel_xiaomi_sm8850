@@ -2494,6 +2494,13 @@ static inline void kiocb_clone(struct kiocb *kiocb, struct kiocb *kiocb_src,
 #define I_DONTCACHE		(1 << 15)
 #define I_SYNC_QUEUED		(1 << 16)
 #define I_PINNING_NETFS_WB	(1 << 17)
+/* smart_cache keeps its cache level (one bit per level) in i_state */
+#define I_SMART_CACHE_SHIFT	28
+#if IS_ENABLED(CONFIG_XRING_SMART_CACHE)
+#define I_SMART_CACHE		(7U << I_SMART_CACHE_SHIFT)
+#else
+#define I_SMART_CACHE		0U
+#endif
 
 #define I_DIRTY_INODE (I_DIRTY_SYNC | I_DIRTY_DATASYNC)
 #define I_DIRTY (I_DIRTY_INODE | I_DIRTY_PAGES)

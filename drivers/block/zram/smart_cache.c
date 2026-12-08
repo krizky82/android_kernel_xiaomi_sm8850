@@ -44,10 +44,11 @@
  * HACK: need to avoid conflict with i_state flag in fs.h
  * i_state is a u32; fs.h uses the low bits (up to I_PINNING_NETFS_WB).
  */
-#define I_CACHE_LEVEL_SHIFT	28
+#define I_CACHE_LEVEL_SHIFT	I_SMART_CACHE_SHIFT
 #define I_CACHE_LEVEL_MASK	(((1U << MEMCG_LEVEL_MAX) - 1) << I_CACHE_LEVEL_SHIFT)
 static_assert(I_PINNING_NETFS_WB < (1U << I_CACHE_LEVEL_SHIFT));
 static_assert(I_CACHE_LEVEL_SHIFT + MEMCG_LEVEL_MAX <= 32);
+static_assert(I_CACHE_LEVEL_MASK == I_SMART_CACHE);
 
 /* HACK: should be defined in page-flags.h */
 #define PF_HEAD(page, enforce)	PF_POISONED_CHECK(compound_head(page))
