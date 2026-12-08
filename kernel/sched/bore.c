@@ -368,24 +368,65 @@ void __init sched_init_bore(void) {
 		static_branch_enable(&sched_credit_key);
 }
 
+static void readjust_task_weight(struct rq *rq, struct task_struct *p) {
+	if (task_has_idle_policy(p)) return;
+
+	int prio = effective_prio_bore(p);
+	struct load_weight lw = {
+		.weight = scale_load(sched_prio_to_weight[prio]),
+		.inv_weight = sched_prio_to_wmult[prio],
+	};
+
+	/*
+	 * Entities attached to a cfs_rq, sleeping ones too, must go through
+	 * reweight_entity() so that vlag and the load averages follow. New
+	 * and PI-boosted tasks are not attached.
+	 */
+	if (p->sched_class == &fair_sched_class &&
+	    !(READ_ONCE(p->__state) & TASK_NEW)) {
+		task_bore(p)->stop_update = true;
+		p->sched_class->reweight_task(rq, p, &lw);
+		task_bore(p)->stop_update = false;
+	} else
+		p->se.load = lw;
+}
+
+/*
+ * A child gets its weight before it is on the task list, where a concurrent
+ * on/off switch cannot find it; set it again once it is visible.
+ */
+void bore_post_fork(struct task_struct *p) {
+	struct rq_flags rf;
+	struct rq *rq = task_rq_lock(p, &rf);
+
+	if (p->sched_class == &fair_sched_class)
+		readjust_task_weight(rq, p);
+	task_rq_unlock(rq, p, &rf);
+}
+
 static void readjust_all_task_weights(void) {
 	struct task_struct *process, *task;
 	struct rq *rq;
 	struct rq_flags rf;
 
-	scoped_guard(write_lock_irq, &tasklist_lock)
+	/* readers keep fork and exit out without blocking IRQs for the walk */
+	scoped_guard(read_lock, &tasklist_lock)
 	/* every thread carries its own penalised weight, not just leaders */
 	for_each_process_thread(process, task) {
-		if (!task_is_bore_eligible(task)) continue;
+		/* by policy, not class: a PI-boosted task returns to fair */
+		if (!fair_policy(task->policy) || task->exit_state) continue;
 		rq = task_rq_lock(task, &rf);
 		update_rq_clock(rq);
-		reweight_task_by_prio(task, effective_prio_bore(task));
+		readjust_task_weight(rq, task);
 		task_rq_unlock(rq, task, &rf);
 	}
 }
 
 int sched_bore_update_handler(const struct ctl_table *table,
 		int write, void __user *buffer, size_t *lenp, loff_t *ppos) {
+	/* keeps the sysctl value, the static key and the weights in step */
+	static DEFINE_MUTEX(sched_bore_mutex);
+	guard(mutex)(&sched_bore_mutex);
 	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
 	if (ret || !write)
 		return ret;

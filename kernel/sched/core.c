@@ -5474,6 +5474,9 @@ void sched_post_fork(struct task_struct *p)
 {
 	uclamp_post_fork(p);
 	scx_post_fork(p);
+#ifdef CONFIG_SCHED_BORE
+	bore_post_fork(p);
+#endif
 }
 
 u64 to_ratio(u64 period, u64 runtime)

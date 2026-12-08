@@ -9162,6 +9162,7 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	struct cfs_rq *cfs_rq = task_cfs_rq(donor);
 	int cse_is_idle, pse_is_idle;
 	bool do_preempt_short = false;
+	bool do_preempt_bore = false;
 	bool ignore = false;
 	bool preempt = false;
 
@@ -9244,14 +9245,13 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 
 #ifdef CONFIG_SCHED_BORE
 	/* only for wakers that may preempt: after the idle/batch checks */
-	if (do_preempt_weight(cfs_rq, pse, se))
-		cancel_protect_slice(se);
+	do_preempt_bore = do_preempt_weight(cfs_rq, pse, se);
 #endif
 
 	/*
 	 * If @p has become the most eligible task, force preemption.
 	 */
-	if (__pick_eevdf(cfs_rq, !do_preempt_short) == pse)
+	if (__pick_eevdf(cfs_rq, !(do_preempt_short || do_preempt_bore)) == pse)
 		goto preempt;
 
 	if (sched_feat(RUN_TO_PARITY) && do_preempt_short)
@@ -9260,7 +9260,8 @@ static void check_preempt_wakeup_fair(struct rq *rq, struct task_struct *p, int 
 	return;
 
 preempt:
-	if (do_preempt_short)
+	/* drop slice protection only when the wakeup really preempts */
+	if (do_preempt_short || do_preempt_bore)
 		cancel_protect_slice(se);
 
 	trace_android_vh_resched_curr_lazy(rq_of(cfs_rq), &ignore);
