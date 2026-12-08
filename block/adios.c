@@ -32,7 +32,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg8"
+#define ADIOS_VERSION "3.3.0+fg9"
 
 /* Android / HyperOS I/O levels (Arunika, "+fg"):
  *
@@ -409,6 +409,11 @@ struct adios_data {
 	atomic64_t level_rqs[ADIOS_LEVELS];
 
 	struct request_queue *queue;
+
+	/* fg9: queued requests by start sector, one tree per data direction,
+	 * so that two of them can be merged with each other */
+	struct rb_root sort_tree[2];
+	u8 merge_level;		// level of the bio being merged, under lock
 };
 
 // Group name -> level table (cpuset and blkio cgroup names)
@@ -442,6 +447,7 @@ struct adios_rq_data {
 	bool managed;
 	bool on_dl_tree;
 	bool async_tier;	// fg5: Tier-3 (asynchronous), set on insert
+	bool sync;	// fg9: REQ_SYNC, own or from a merged request
 	u8  level;	// Android / HyperOS I/O level (see "+fg" above)
 } __attribute__((aligned(64)));
 
@@ -484,7 +490,8 @@ static bool lm_update_small_buckets(struct latency_model *model,
 		outlier_percentile = 100;
 
 	// Calculate the threshold weight for outlier detection
-	threshold_weight = (total_weight * outlier_percentile) / 100;
+	/* round up: rounding down dropped a lone sample (99% of 1 is 0) */
+	threshold_weight = div_u64(total_weight * outlier_percentile + 99, 100);
 
 	// Identify the bucket that corresponds to the outlier threshold
 	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
@@ -557,7 +564,8 @@ static bool lm_update_large_buckets(struct latency_model *model,
 		outlier_percentile = 100;
 
 	// Calculate the threshold weight for outlier detection
-	threshold_weight = (total_weight * outlier_percentile) / 100;
+	/* round up: rounding down dropped a lone sample (99% of 1 is 0) */
+	threshold_weight = div_u64(total_weight * outlier_percentile + 99, 100);
 
 	// Identify the bucket that corresponds to the outlier threshold
 	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
@@ -914,7 +922,7 @@ static u64 adios_rq_deadline(struct adios_data *ad, struct request *rq,
 
 	/* fg5: remember the tier; the level shift below moves synchronous
 	 * deadlines too, so "deadline != start time" no longer tells it */
-	*async = !(rq->cmd_flags & REQ_SYNC);
+	*async = !rd->sync;
 
 	/* Tier-2: Synchronous Requests
 	 * - Needs to be FIFO within a same optype
@@ -1033,6 +1041,9 @@ static void remove_request(struct adios_data *ad, struct request *rq) {
 	// We might not be on the rbtree, if we are doing an insert merge
 	if (rd->on_dl_tree)
 		del_from_dl_tree(ad, dl_idx, rq);
+
+	if (!RB_EMPTY_NODE(&rq->rb_node))
+		elv_rb_del(&ad->sort_tree[rq_data_dir(rq)], rq);
 
 	elv_rqhash_del(q, rq);
 	if (q->last_merge == rq)
@@ -1369,6 +1380,11 @@ static void adios_request_merged(struct request_queue *q, struct request *req,
 
 	if (WARN_ON_ONCE(!get_rq_data(req)->on_dl_tree))
 		return;
+	/* a front merge moved the start sector */
+	if (type == ELEVATOR_FRONT_MERGE && !RB_EMPTY_NODE(&req->rb_node)) {
+		elv_rb_del(&ad->sort_tree[rq_data_dir(req)], req);
+		elv_rb_add(&ad->sort_tree[rq_data_dir(req)], req);
+	}
 	adios_reposition_merged(ad, req);
 }
 
@@ -1378,6 +1394,7 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 	struct adios_data *ad = q->elevator->elevator_data;
 	struct adios_rq_data *rd = get_rq_data(req);
 	u8 next_level = get_rq_data(next)->level;
+	bool next_sync = get_rq_data(next)->sync;
 
 	lockdep_assert_held(&ad->lock);
 
@@ -1390,19 +1407,39 @@ static void adios_merged_requests(struct request_queue *q, struct request *req,
 	if (rd->on_dl_tree) {
 		/* fg6: the merged request serves both submitters: keep the
 		 * more urgent level. The key still holds the old level's
-		 * deadline, so the tree lookup in the resort finds it. */
-		bool more_urgent = next_level < rd->level;
+		 * deadline, so the tree lookup in the resort finds it.
+		 * fg9: likewise a synchronous @next makes @req synchronous. */
+		bool more_urgent = next_level < rd->level ||
+				   (next_sync && !rd->sync);
 		bool dl_idx = adios_optype_not_read(req);
 
 		if (more_urgent) {
 			del_from_dl_tree(ad, dl_idx, req);
-			rd->level = next_level;
+			rd->level = min(rd->level, next_level);
+			rd->sync |= next_sync;
 			adios_refresh_rq_size(ad, req);
 			add_to_dl_tree(ad, dl_idx, req);
 		} else {
 			adios_reposition_merged(ad, req);
 		}
 	}
+}
+
+/*
+ * fg9: do not let a bio somebody waits for join a request that will be
+ * dispatched later than a request of its own would: it is better off alone.
+ * Asynchronous writes merge regardless.
+ */
+static bool adios_allow_merge(struct request_queue *q, struct request *rq,
+		struct bio *bio) {
+	struct adios_data *ad = q->elevator->elevator_data;
+	struct adios_rq_data *rd = get_rq_data(rq);
+
+	lockdep_assert_held(&ad->lock);
+
+	if ((bio->bi_opf & REQ_SYNC) && !rd->sync)
+		return false;
+	return !op_is_sync(bio->bi_opf) || ad->merge_level >= rd->level;
 }
 
 // Try to merge a bio into an existing rq before associating it with an rq
@@ -1412,11 +1449,21 @@ static bool adios_bio_merge(struct request_queue *q, struct bio *bio,
 	struct adios_data *ad = q->elevator->elevator_data;
 	struct request *free = NULL;
 	bool ret;
+	u8 level;
+
+	/* nothing is queued that a bio could join */
+	if (!(atomic_read(&ad->state) &
+	      (ADIOS_STATE_DL_0 | ADIOS_STATE_DL_1)))
+		return false;
+
+	/* looked up before taking the lock: it calls into cgroup and QoS */
+	level = adios_current_level(ad, bio->bi_ioprio, bio->bi_opf, false);
 
 	/* fg3: wait for the lock like mq-deadline; a trylock dropped merges
 	 * under contention and turned them into extra small requests */
 	spin_lock_irqsave(&ad->lock, flags);
 
+	ad->merge_level = level;
 	ret = blk_mq_sched_try_merge(q, bio, nr_segs, &free);
 	spin_unlock_irqrestore(&ad->lock, flags);
 
@@ -1435,6 +1482,7 @@ static bool merge_or_insert_to_dl_tree(struct adios_data *ad,
 	add_to_dl_tree(ad, dl_idx, rq);
 
 	if (rq_mergeable(rq)) {
+		elv_rb_add(&ad->sort_tree[rq_data_dir(rq)], rq);
 		elv_rqhash_add(q, rq);
 		if (!q->last_merge)
 			q->last_merge = rq;
@@ -1507,6 +1555,7 @@ static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
 	u8 optype = adios_optype(rq);
 
 	rd->managed = true;
+	rd->sync = rq->cmd_flags & REQ_SYNC;
 	adios_settle_level(ad, rd, rq);
 	rd->block_size = blk_rq_bytes(rq);
 	rd->pred_lat =
@@ -1545,6 +1594,7 @@ static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
 	bool stable = false;
 
 	rd->managed = true;
+	rd->sync = rq->cmd_flags & REQ_SYNC;
 	adios_settle_level(ad, rd, rq);
 	rd->block_size = blk_rq_bytes(rq);
 	rd->pred_lat =
@@ -2030,16 +2080,22 @@ static void update_timer_callback(struct timer_list *t) {
 static void adios_completed_request(struct request *rq, u64 now) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 	struct adios_rq_data *rd = get_rq_data(rq);
-	union adios_in_flight_rqs ifr = { .scalar = 0 };
+	union adios_in_flight_rqs ifr;
 
-	if (rd->managed) {
-		union adios_in_flight_rqs ifr_to_sub = {
-			.count          = 1,
-			.total_pred_lat = rd->pred_lat,
-		};
-		ifr.scalar = atomic64_sub_return(
-			ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
-	}
+	/*
+	 * fg9: never queued here (an empty flush, which arrives as a write):
+	 * it moved no data and must not reset last_completed_ns, which made
+	 * the next latency sample include time spent behind other requests.
+	 */
+	if (!rd->managed)
+		return;
+
+	union adios_in_flight_rqs ifr_to_sub = {
+		.count          = 1,
+		.total_pred_lat = rd->pred_lat,
+	};
+	ifr.scalar = atomic64_sub_return(
+		ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
 	u8 optype = adios_optype(rq);
 
 	unsigned long flags;
@@ -2985,6 +3041,7 @@ static struct elevator_type mq_adios = {
 		.depth_updated		= adios_depth_updated,
 		.request_merged		= adios_request_merged,
 		.requests_merged	= adios_merged_requests,
+		.allow_merge		= adios_allow_merge,
 		.bio_merge			= adios_bio_merge,
 		.insert_requests	= adios_insert_requests,
 		.prepare_request	= adios_prepare_request,
