@@ -3239,7 +3239,7 @@ static ssize_t recompress_store(struct device *dev,
 }
 
 #if defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
-int zram_recompd_idle_pass(bool recompress)
+int zram_recompd_idle_pass(bool recompress, u32 threshold)
 {
 	struct zram *zram;
 	int id = 0, ret = 0;
@@ -3259,7 +3259,7 @@ int zram_recompd_idle_pass(bool recompress)
 
 		if (init_done(zram) && zram->num_active_comps > 1) {
 			if (recompress)
-				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, 0,
+				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, threshold,
 							     ZRAM_SECONDARY_COMP,
 							     zram->num_active_comps,
 							     NULL, ULLONG_MAX);
@@ -3287,15 +3287,16 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	struct zram *zram = zgroup->zram;
 	u64 num_recomp_pages = ULLONG_MAX;
 	u32 prio = ZRAM_SECONDARY_COMP, prio_max, old_prio;
-	u32 *idxs = NULL, nr_idxs = 0, cap, i, hidx, idx;
+	u32 i;
 	struct page *page;
 	long done = 0;
 	int err = 0, nomem = 0;
 
 	if (!gid || gid >= zgroup->nr_grps)
 		return -EINVAL;
+	/* not -EINVAL: recompd must retry once the threshold is corrected */
 	if (threshold >= huge_class_size)
-		return -EINVAL;
+		return -ERANGE;
 
 	/* trylock avoids AB-BA deadlock with zram_reset_device (init_lock -> zgroup_rwsem) */
 	if (!down_read_trylock(&zram->init_lock))
@@ -3310,8 +3311,7 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 		err = -EINVAL;		/* no secondary algorithm */
 		goto out_unlock;
 	}
-	cap = atomic_read(&zgroup->stats[gid].obj_pages);
-	if ((int)cap <= 0)
+	if (atomic_read(&zgroup->stats[gid].obj_pages) <= 0)
 		goto out_unlock;
 
 	/* no concurrent writeback/recompress (same rule as recompress_store) */
@@ -3327,26 +3327,11 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	}
 
 	/*
-	 * Snapshot this memcg's object indices from zgroup's per-gid ilist
-	 * instead of linearly scanning all nr_objs slots.
+	 * Scan the slot owner array. Walking zgroup's per-gid ilist would
+	 * hold its bit spinlock, with preemption off, for the whole memcg.
 	 */
-	cap = min_t(u32, cap + 64, zgroup->nr_objs);
-	idxs = kvmalloc_array(cap, sizeof(*idxs), GFP_KERNEL);
-	if (idxs) {
-		hidx = gid + zgroup->nr_objs;
-		ilist_lock(hidx, zgroup->obj_tab);
-		ilist_for_each_idx_reverse(idx, hidx, zgroup->obj_tab) {
-			if (ilist_test_priv_nolock(idx, zgroup->obj_tab))
-				continue;	/* ZRAM_SAME */
-			if (nr_idxs >= cap)
-				break;
-			idxs[nr_idxs++] = idx;
-		}
-		ilist_unlock(hidx, zgroup->obj_tab);
-	}
-
-	for (i = 0; i < (idxs ? nr_idxs : zgroup->nr_objs); ) {
-		u32 index = idxs ? idxs[i] : i;
+	for (i = 0; i < zgroup->nr_objs; ) {
+		u32 index = i;
 
 		if (!(i & 4095)) {
 			cond_resched();
@@ -3355,7 +3340,7 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 				break;
 			}
 		}
-		if (!idxs && READ_ONCE(zgroup->memcg_ids[index]) != gid) {
+		if (READ_ONCE(zgroup->memcg_ids[index]) != gid) {
 			i++;
 			continue;
 		}
@@ -3389,7 +3374,6 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 		nomem = 0;
 		i++;
 	}
-	kvfree(idxs);
 	__free_page(page);
 out_pp:
 	atomic_set(&zram->pp_in_progress, 0);

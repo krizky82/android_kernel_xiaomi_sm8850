@@ -46,7 +46,7 @@ static inline long zram_recompress_gid(struct zram_group *zgroup,
 #if defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK) && defined(CONFIG_ZRAM_MULTI_COMP)
 int zram_recompd_init(void);
 void zram_recompd_exit(void);
-int zram_recompd_idle_pass(bool recompress);
+int zram_recompd_idle_pass(bool recompress, u32 threshold);
 #else
 static inline int zram_recompd_init(void) { return 0; }
 static inline void zram_recompd_exit(void) { }

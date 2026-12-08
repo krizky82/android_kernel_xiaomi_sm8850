@@ -229,7 +229,7 @@ static int recompd_fn(void *unused)
 		}
 		if (ii && !idle_armed) {
 			/* first pass: mark everything, recompress one interval on */
-			if (zram_recompd_idle_pass(false) == -EINTR)
+			if (zram_recompd_idle_pass(false, 0) == -EINTR)
 				continue;	/* suspend/stop: arm again after it */
 			next_idle = jiffies + (unsigned long)ii * HZ;
 			idle_armed = true;
@@ -261,7 +261,8 @@ static int recompd_fn(void *unused)
 			break;
 		try_to_freeze();	/* between the passes, no locks held */
 		if (ii && idle_armed && time_after_eq(jiffies, next_idle)) {
-			int ret = zram_recompd_idle_pass(true);
+			int ret = zram_recompd_idle_pass(true,
+						 READ_ONCE(recomp_threshold));
 
 			WRITE_ONCE(recompd_stats.i_passes, recompd_stats.i_passes + 1);
 			if (ret == -EAGAIN || ret == -ENOMEM)
