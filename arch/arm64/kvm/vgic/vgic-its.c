@@ -2114,7 +2114,7 @@ static int vgic_its_save_ite(struct vgic_its *its, struct its_device *dev,
 	 * reads back as invalid.
 	 */
 	if (!ite->collection)
-		return vgic_its_write_entry_lock(its, gpa, 0ULL, ite);
+		return vgic_its_write_entry_lock(its, gpa, 0ULL, ite_esz);
 
 	next_offset = compute_next_eventid_offset(&dev->itt_head, ite);
 	val = ((u64)next_offset << KVM_ITS_ITE_NEXT_SHIFT) |
