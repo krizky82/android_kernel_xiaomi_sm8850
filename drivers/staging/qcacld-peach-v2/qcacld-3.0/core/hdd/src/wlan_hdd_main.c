@@ -11644,7 +11644,13 @@ int wlan_hdd_set_mon_chan(struct hdd_adapter *adapter)
 				wlan_hdd_delete_mon_link(adapter, link_info);
 			}
 			return 0;
-		} else if (wlan_hdd_validate_vdev_id(link_info->vdev_id)) {
+		} else if (!link_info->vdev ||
+			   wlan_hdd_validate_vdev_id(link_info->vdev_id)) {
+			/*
+			 * A dynamic monitor adapter can carry a preset vdev id
+			 * while its vdev object is still NULL. Check the object,
+			 * not just the id, or no monitor vdev is ever created.
+			 */
 			hdd_debug("Create mon vdev");
 			ret = hdd_vdev_create(link_info);
 			if (ret) {
@@ -11922,6 +11928,15 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx, bool rtnl_held)
 							  dbgid);
 				continue;
 			}
+
+			/*
+			 * Dynamic monitor interfaces created via cfg80211 skip
+			 * __hdd_mon_open(), so cdp_set_monitor_mode() is never
+			 * called and DP delivers no frames. Enable it here.
+			 */
+			ret = hdd_enable_monitor_mode(adapter->dev);
+			if (ret)
+				hdd_err("Failed to enable DP monitor mode: %d", ret);
 
 			wlan_hdd_set_mon_chan(adapter);
 			break;
