@@ -116,6 +116,9 @@
 #include <wlan_hdd_ipa.h>
 #include "hif.h"
 #include "wma.h"
+#include "wma_frame_inject.h"
+#include <net/regulatory.h>
+#include <wlan_reg_services_api.h>
 #include "wlan_policy_mgr_api.h"
 #include "wlan_hdd_tsf.h"
 #include "bmi.h"
@@ -126,6 +129,7 @@
 #include "wlan_hdd_disa.h"
 #include <dispatcher_init_deinit.h>
 #include "wlan_hdd_object_manager.h"
+#include "wlan_hdd_frame_inject.h"
 #include "cds_utils.h"
 #include <cdp_txrx_handle.h>
 #include <qca_vendor.h>
@@ -3475,6 +3479,9 @@ static int __hdd_mon_open(struct net_device *dev)
 
 	if (test_bit(DEVICE_IFACE_OPENED, &adapter->event_flags)) {
 		hdd_debug_rl("Monitor interface is already up");
+		wlan_hdd_netif_queue_control(adapter,
+					     WLAN_START_ALL_NETIF_QUEUE_N_CARRIER,
+					     WLAN_CONTROL_PATH);
 		return 0;
 	}
 
@@ -3506,7 +3513,6 @@ static int __hdd_mon_open(struct net_device *dev)
 			hdd_err("hdd_start_adapters() successful !");
 		}
 		hdd_mon_turn_off_ps_and_wow(hdd_ctx);
-		set_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
 	}
 
 	ret = hdd_set_mon_rx_cb(dev);
@@ -3514,13 +3520,40 @@ static int __hdd_mon_open(struct net_device *dev)
 	if (!ret)
 		ret = hdd_enable_monitor_mode(dev);
 
-	if (!ret) {
+	/*
+	 * Only mark the interface open once the monitor datapath and RX
+	 * callback are actually configured. Otherwise a transient failure
+	 * is permanently masked by the "already up" early return above.
+	 */
+	if (!ret)
+		set_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+
+	/*
+	 * The global-monitor BBM policy conflicts with an active STA in
+	 * STA+MON concurrency; only apply it for standalone monitor mode.
+	 */
+	if (!ret && con_mode == QDF_GLOBAL_MONITOR_MODE) {
 		param.policy = BBM_DRIVER_MODE_POLICY;
 		param.policy_info.driver_mode = QDF_GLOBAL_MONITOR_MODE;
 		ucfg_dp_bbm_apply_independent_policy(hdd_ctx->psoc, &param);
+	}
+
+	if (!ret)
 		ucfg_dp_set_current_throughput_level(hdd_ctx->psoc,
 						     PLD_BUS_WIDTH_VERY_HIGH);
+
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (!ret) {
+		hdd_frame_inject_enable(adapter);
+		/*
+		 * Stock monitor mode is RX-only and never asserts carrier, so
+		 * the core keeps the noop qdisc and drops every packet before
+		 * ndo_start_xmit (hdd_mon_start_xmit) is reached.
+		 */
+		netif_tx_start_all_queues(dev);
+		netif_carrier_on(dev);
 	}
+#endif
 
 	return ret;
 }
@@ -7450,10 +7483,114 @@ static const struct net_device_ops wlan_drv_ops = {
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
 /* Monitor mode net_device_ops, does not Tx and most of operations. */
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+static netdev_tx_t hdd_mon_start_xmit(struct sk_buff *skb, struct net_device *dev)
+{
+	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
+	struct inject_frame_req *req;
+	struct hdd_frame_inject_ioctl ioctl_data = {0};
+	uint8_t *frame_data;
+	unsigned int rt_len = 0;
+	QDF_STATUS status;
+
+	if (!adapter || !skb)
+		goto drop;
+
+	if (adapter->device_mode != QDF_MONITOR_MODE &&
+	    dev->type != ARPHRD_IEEE80211_RADIOTAP)
+		goto drop;
+
+	if (!adapter->injection_ctx || !hdd_injection_is_globally_enabled())
+		goto drop;
+
+	/* AF_PACKET monitor TX must take the monitor injection path. */
+	adapter->injection_ctx->is_monitor_mode = true;
+
+	frame_data = skb->data;
+	/*
+	 * Radiotap header: u8 version (0), u8 pad, __le16 length. Parsed by
+	 * hand because net/ieee80211_radiotap.h clashes with the
+	 * IEEE80211_CHAN_* macros in cds_ieee80211_common_i.h.
+	 */
+	if (skb->len > 8 && skb->data[0] == 0) {
+		rt_len = skb->data[2] | (skb->data[3] << 8);
+		if (rt_len >= 8 && rt_len < skb->len)
+			frame_data = skb->data + rt_len;
+		else
+			rt_len = 0;
+	}
+
+	ioctl_data.frame_len = skb->len - rt_len;
+	if (!ioctl_data.frame_len || ioctl_data.frame_len > HDD_FRAME_INJECT_MAX_SIZE)
+		goto drop;
+
+	ioctl_data.frame_data = frame_data;
+	req = NULL;
+	/* Build request directly from kernel buffer (no copy_from_user). */
+	{
+		struct inject_frame_req *injection_req;
+
+		injection_req = qdf_mem_malloc(sizeof(*injection_req));
+		if (!injection_req)
+			goto drop;
+		injection_req->frame_data = qdf_mem_malloc(ioctl_data.frame_len);
+		if (!injection_req->frame_data) {
+			qdf_mem_free(injection_req);
+			goto drop;
+		}
+		qdf_mem_copy(injection_req->frame_data, frame_data, ioctl_data.frame_len);
+		injection_req->frame_len = ioctl_data.frame_len;
+		injection_req->tx_flags = ioctl_data.tx_flags;
+		injection_req->retry_count = ioctl_data.retry_count;
+		injection_req->tx_rate = ioctl_data.tx_rate;
+		injection_req->submit_time = qdf_get_log_timestamp();
+		injection_req->queue_time = 0;
+		injection_req->process_time = 0;
+		injection_req->complete_time = 0;
+		injection_req->timestamp = qdf_get_log_timestamp();
+		injection_req->session_id = 0;
+		{
+			static qdf_atomic_t mon_sid;
+			static bool mon_sid_init;
+			if (!mon_sid_init) { qdf_atomic_init(&mon_sid); qdf_atomic_set(&mon_sid, 1); mon_sid_init = true; }
+			injection_req->session_id = qdf_atomic_inc_return(&mon_sid);
+		}
+		req = injection_req;
+	}
+
+	status = hdd_process_frame_injection(adapter, req);
+	if (QDF_IS_STATUS_ERROR(status)) {
+		hdd_err_rl("mon xmit: hdd_process_frame_injection failed %d", status);
+		if (req) {
+			if (req->frame_data)
+				qdf_mem_free(req->frame_data);
+			qdf_mem_free(req);
+		}
+		goto drop;
+	}
+
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+
+drop:
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+#endif
+
 static const struct net_device_ops wlan_mon_drv_ops = {
 	.ndo_open = hdd_mon_open,
 	.ndo_stop = hdd_stop,
 	.ndo_get_stats = hdd_get_stats,
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	.ndo_start_xmit = hdd_mon_start_xmit,
+#endif
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0)
+	.ndo_do_ioctl = hdd_ioctl,
+#endif
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+	.ndo_siocdevprivate = hdd_dev_private_ioctl,
+#endif
 };
 
 /**
@@ -8070,6 +8207,8 @@ bool hdd_is_vdev_in_conn_state(struct wlan_hdd_link_info *link_info)
 	case QDF_P2P_GO_MODE:
 		return (qdf_atomic_test_bit(SOFTAP_BSS_STARTED,
 					    link_info->link_flags));
+	case QDF_MONITOR_MODE:
+		return false;
 	default:
 		hdd_err("Device mode %d invalid",
 			link_info->adapter->device_mode);
@@ -10071,8 +10210,7 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 	hdd_sta_info_init(&adapter->cache_sta_info_list);
 
 	for (i = 0; i < NET_DEV_HOLD_ID_MAX; i++)
-		qdf_atomic_init(
-			&adapter->net_dev_hold_ref_count[NET_DEV_HOLD_ID_MAX]);
+		qdf_atomic_init(&adapter->net_dev_hold_ref_count[i]);
 
 	/* Add it to the hdd's session list. */
 	status = hdd_add_adapter_back(hdd_ctx, adapter);
@@ -10080,6 +10218,13 @@ struct hdd_adapter *hdd_open_adapter(struct hdd_context *hdd_ctx,
 		goto err_destroy_adapter_features_update_work;
 
 	hdd_apf_context_init(adapter);
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	{
+		QDF_STATUS inj_status = hdd_init_frame_injection(adapter);
+		if (QDF_IS_STATUS_ERROR(inj_status))
+			hdd_err("frame injection init failed: %d", inj_status);
+	}
+#endif
 
 	policy_mgr_set_concurrency_mode(hdd_ctx->psoc, session_type);
 
@@ -10131,6 +10276,9 @@ static void __hdd_close_adapter(struct hdd_context *hdd_ctx,
 	qdf_mutex_destroy(&adapter->blocked_scan_request_q_lock);
 	policy_mgr_clear_concurrency_mode(hdd_ctx->psoc, adapter->device_mode);
 	qdf_event_destroy(&adapter->peer_cleanup_done);
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	hdd_deinit_frame_injection(adapter);
+#endif
 	hdd_adapter_feature_update_work_deinit(adapter);
 	hdd_cleanup_adapter(hdd_ctx, adapter, rtnl_held);
 	ucfg_dp_destroy_intf(hdd_ctx->psoc, &adapter_mac);
@@ -10681,6 +10829,10 @@ static int hdd_stop_mon_adapter(struct hdd_adapter *adapter)
 	struct wlan_hdd_link_info *link_info;
 	int status;
 	bool is_imps_enabled;
+
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	hdd_frame_inject_disable(adapter);
+#endif
 
 	hdd_adapter_for_each_active_link_info(adapter, link_info) {
 		status = wlan_hdd_delete_mon_link(adapter, link_info);
@@ -13061,6 +13213,130 @@ bool hdd_is_2g_supported(struct hdd_context *hdd_ctx)
 		return false;
 }
 
+/* Defined in umac/regulatory/core/src/reg_build_chan_list.c */
+extern bool unlock_all_channels;
+
+void hdd_apply_all_channels_regdomain(struct wiphy *wiphy);
+
+/*
+ * Rebuild a regdomain from the driver's current (region-restricted) channel
+ * list. Used when the all-channels unlock is turned off at runtime so the
+ * cfg80211 view returns to the normal country rules.
+ */
+static void hdd_apply_driver_list_regdomain(struct wiphy *wiphy)
+{
+	struct hdd_context *hdd_ctx = wiphy_priv(wiphy);
+	struct regulatory_channel *list;
+	struct ieee80211_regdomain *regd;
+	struct ieee80211_reg_rule *rules;
+	uint32_t i, n_rules = 0;
+	uint32_t fmin[3] = {0}, fmax[3] = {0};
+	int32_t pwr[3] = {0};
+
+	list = kzalloc(sizeof(*list) * NUM_CHANNELS, GFP_KERNEL);
+	if (!list)
+		return;
+	if (QDF_IS_STATUS_ERROR(
+			wlan_reg_get_current_chan_list(hdd_ctx->pdev, list))) {
+		kfree(list);
+		return;
+	}
+
+	for (i = 0; i < NUM_CHANNELS; i++) {
+		int band = list[i].center_freq < 3000 ? 0 :
+			   (list[i].center_freq < 6000 ? 1 : 2);
+
+		if (list[i].state != CHANNEL_STATE_ENABLE)
+			continue;
+		if (!fmin[band] || list[i].center_freq < fmin[band])
+			fmin[band] = list[i].center_freq;
+		if (list[i].center_freq > fmax[band])
+			fmax[band] = list[i].center_freq;
+		if (list[i].tx_power > pwr[band])
+			pwr[band] = list[i].tx_power;
+	}
+	kfree(list);
+
+	regd = kzalloc(sizeof(*regd) + 3 * sizeof(*rules), GFP_KERNEL);
+	if (!regd)
+		return;
+	regd->alpha2[0] = hdd_ctx->reg.alpha2[0];
+	regd->alpha2[1] = hdd_ctx->reg.alpha2[1];
+	regd->dfs_region = NL80211_DFS_UNSET;
+	rules = regd->reg_rules;
+
+	for (i = 0; i < 3; i++) {
+		if (!fmin[i])
+			continue;
+		rules[n_rules].freq_range.start_freq_khz =
+			MHZ_TO_KHZ(fmin[i] - 10);
+		rules[n_rules].freq_range.end_freq_khz =
+			MHZ_TO_KHZ(fmax[i] + 10);
+		rules[n_rules].freq_range.max_bandwidth_khz =
+			MHZ_TO_KHZ(i == 0 ? 40 : 320);
+		rules[n_rules].power_rule.max_antenna_gain = DBI_TO_MBI(6);
+		rules[n_rules].power_rule.max_eirp =
+			DBM_TO_MBM(pwr[i] > 0 ? pwr[i] : 20);
+		n_rules++;
+	}
+	regd->n_reg_rules = n_rules;
+	if (regulatory_set_wiphy_regd(wiphy, regd))
+		hdd_err("Failed to restore region regdomain");
+	kfree(regd);
+}
+
+/*
+ * Give cfg80211 an explicitly permissive regdomain for this self-managed
+ * wiphy. Without this, cfg80211 re-applies its own (country-derived)
+ * regdomain and marks restricted channels disabled in `iw list` even after
+ * the driver's channel list has been unlocked.
+ */
+void hdd_apply_all_channels_regdomain(struct wiphy *wiphy)
+{
+	struct ieee80211_regdomain *regd;
+	struct ieee80211_reg_rule *rule;
+
+	if (!unlock_all_channels) {
+		hdd_apply_driver_list_regdomain(wiphy);
+		return;
+	}
+
+	regd = kzalloc(sizeof(*regd) + 3 * sizeof(*rule), GFP_KERNEL);
+	if (!regd) {
+		hdd_err("Failed to allocate all-channels regdomain");
+		return;
+	}
+
+	regd->n_reg_rules = 3;
+	regd->alpha2[0] = '0';
+	regd->alpha2[1] = '0';
+	regd->dfs_region = NL80211_DFS_UNSET;
+
+	rule = regd->reg_rules;
+	/* 2.4 GHz including channel 14 */
+	rule[0].freq_range.start_freq_khz = MHZ_TO_KHZ(2400);
+	rule[0].freq_range.end_freq_khz = MHZ_TO_KHZ(2500);
+	rule[0].freq_range.max_bandwidth_khz = MHZ_TO_KHZ(40);
+	rule[0].power_rule.max_antenna_gain = DBI_TO_MBI(6);
+	rule[0].power_rule.max_eirp = DBM_TO_MBM(30);
+	/* 5 GHz, all UNII bands including DFS */
+	rule[1].freq_range.start_freq_khz = MHZ_TO_KHZ(5000);
+	rule[1].freq_range.end_freq_khz = MHZ_TO_KHZ(5900);
+	rule[1].freq_range.max_bandwidth_khz = MHZ_TO_KHZ(320);
+	rule[1].power_rule.max_antenna_gain = DBI_TO_MBI(6);
+	rule[1].power_rule.max_eirp = DBM_TO_MBM(30);
+	/* 6 GHz */
+	rule[2].freq_range.start_freq_khz = MHZ_TO_KHZ(5900);
+	rule[2].freq_range.end_freq_khz = MHZ_TO_KHZ(7125);
+	rule[2].freq_range.max_bandwidth_khz = MHZ_TO_KHZ(320);
+	rule[2].power_rule.max_antenna_gain = DBI_TO_MBI(6);
+	rule[2].power_rule.max_eirp = DBM_TO_MBM(30);
+
+	if (regulatory_set_wiphy_regd(wiphy, regd))
+		hdd_err("Failed to set all-channels regdomain");
+	kfree(regd);
+}
+
 static int hdd_wiphy_init(struct hdd_context *hdd_ctx)
 {
 	struct wiphy *wiphy;
@@ -13119,6 +13395,8 @@ static int hdd_wiphy_init(struct hdd_context *hdd_ctx)
 		hdd_err("wiphy registration failed");
 		return ret_val;
 	}
+
+	hdd_apply_all_channels_regdomain(wiphy);
 
 	/* Check the kernel version for upstream commit aced43ce780dc5 that
 	 * has support for processing user cell_base hints when wiphy is
@@ -21820,6 +22098,12 @@ static void hdd_stop_present_mode(struct hdd_context *hdd_ctx,
 		hdd_info("Release wakelock for monitor mode!");
 		qdf_wake_lock_release(&hdd_ctx->monitor_mode_wakelock,
 				      WIFI_POWER_EVENT_WAKELOCK_MONITOR_MODE);
+		/*
+		 * Tear down any hidden injection helper vdev before adapters
+		 * are stopped, otherwise the orphaned vdev asserts in FW.
+		 */
+		wma_injection_pre_stop_cleanup(
+			cds_get_context(QDF_MODULE_ID_WMA));
 		fallthrough;
 	case QDF_GLOBAL_MISSION_MODE:
 	case QDF_GLOBAL_FTM_MODE:

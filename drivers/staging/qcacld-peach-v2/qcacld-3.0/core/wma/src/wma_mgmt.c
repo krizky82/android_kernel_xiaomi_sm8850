@@ -27,6 +27,7 @@
 
 #include "wma.h"
 #include "wma_api.h"
+#include "wma_frame_inject.h"
 #include "cds_api.h"
 #include "wmi_unified_api.h"
 #include "wlan_qct_sys.h"
@@ -3297,10 +3298,10 @@ static int wma_process_mgmt_tx_completion(tp_wma_handle wma_handle,
 	}
 
 	buf = mgmt_txrx_get_nbuf(pdev, desc_id);
+	if (!buf)
+		return -EINVAL;
 
-
-	if (buf)
-		wma_mgmt_unmap_buf(wma_handle, buf);
+	wma_mgmt_unmap_buf(wma_handle, buf);
 
 	if (vdev_id == INVALID_VDEV_ID)
 		mgmt_params.vdev_id = mgmt_txrx_get_vdev_id(pdev, desc_id);
@@ -3399,6 +3400,20 @@ int wma_mgmt_tx_completion_handler(void *handle, uint8_t *cmpl_event_params,
 	if (WMI_VDEV_ID_VALID_FROM_INFO_GET(cmpl_params->info))
 		vdev_id = WMI_VDEV_ID_FROM_INFO_GET(cmpl_params->info);
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	if (!cmpl_params->desc_id ||
+	    WMA_IS_INJECTION_DESC_ID(cmpl_params->desc_id)) {
+		uint32_t norm_status = cmpl_params->status;
+
+		if (norm_status >= WMI_MGMT_TX_COMP_TYPE_MAX)
+			norm_status &= 0x3;
+		wma_handle_injection_fw_response(wma_handle,
+						 cmpl_params->desc_id,
+						 norm_status);
+		return 0;
+	}
+#endif
+
 	wma_process_mgmt_tx_completion(wma_handle, cmpl_params->desc_id,
 				       cmpl_params->status, vdev_id,
 				       cmpl_params->ack_rssi, band);
@@ -3474,6 +3489,14 @@ int wma_mgmt_tx_bundle_completion_handler(void *handle, uint8_t *buf,
 				status[i], &params);
 		}
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+		if (WMA_IS_INJECTION_DESC_ID(desc_ids[i])) {
+			wma_handle_injection_fw_response(wma_handle,
+							 desc_ids[i],
+							 status[i]);
+			continue;
+		}
+#endif
 		wma_process_mgmt_tx_completion(wma_handle,
 					       desc_ids[i], status[i],
 					       INVALID_VDEV_ID, 0,

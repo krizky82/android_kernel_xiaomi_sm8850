@@ -51,6 +51,7 @@
 #include "qdf_func_tracker.h"
 #include "wlan_cm_roam_ucfg_api.h"
 #include "wlan_tdls_api.h"
+#include "wlan_hdd_frame_inject.h"
 
 #if defined(LINUX_QCMBR)
 #define SIOCIOCTLTX99 (SIOCDEVPRIVATE+13)
@@ -7830,6 +7831,16 @@ static int __hdd_ioctl(struct net_device *dev, void __user *data, int cmd)
 		else
 			ret = hdd_driver_ioctl(adapter->deflink, data);
 		break;
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	case SIOCDEVPRIVATE_FRAME_INJECT:
+		{
+			struct ifreq ifr_local = {0};
+			/* __hdd_ioctl receives raw data ptr; frame inject expects ifr */
+			ifr_local.ifr_data = data;
+			ret = hdd_frame_inject_ioctl(dev, &ifr_local, cmd);
+		}
+		break;
+#endif
 	default:
 		hdd_warn("unknown ioctl %d", cmd);
 		ret = -EINVAL;

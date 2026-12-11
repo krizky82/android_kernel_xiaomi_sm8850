@@ -177,6 +177,19 @@ QDF_STATUS wlan_reg_get_current_chan_list(struct wlan_objmgr_pdev *pdev,
 
 qdf_export_symbol(wlan_reg_get_current_chan_list);
 
+void wlan_reg_refresh_current_chan_list(struct wlan_objmgr_pdev *pdev)
+{
+	struct wlan_regulatory_pdev_priv_obj *pdev_priv_obj;
+
+	pdev_priv_obj = reg_get_pdev_obj(pdev);
+	if (!pdev_priv_obj)
+		return;
+
+	reg_compute_pdev_current_chan_list(pdev_priv_obj);
+}
+
+qdf_export_symbol(wlan_reg_refresh_current_chan_list);
+
 bool wlan_reg_is_freq_enabled(struct wlan_objmgr_pdev *pdev,
 			      qdf_freq_t freq,
 			      enum supported_6g_pwr_types in_6g_pwr_mode)

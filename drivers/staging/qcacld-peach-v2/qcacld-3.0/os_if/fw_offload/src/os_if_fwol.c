@@ -212,7 +212,9 @@ int os_if_fwol_get_thermal_stats_req(struct wlan_objmgr_psoc *psoc,
 
 	status = ucfg_fwol_send_get_thermal_stats_cmd(psoc, req, callback,
 						      context);
-	if (!QDF_IS_STATUS_SUCCESS(status))
+	/* E_NOSUPPORT means the feature is disabled/unsupported, not a send
+	 * failure; only log genuine command failures as errors. */
+	if (QDF_IS_STATUS_ERROR(status) && status != QDF_STATUS_E_NOSUPPORT)
 		osif_err("Failed to send get thermal stats cmd to FW, %d",
 			 status);
 

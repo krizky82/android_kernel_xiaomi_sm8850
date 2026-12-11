@@ -1472,6 +1472,10 @@ enum hdd_wlm_latency_level {
  * @enable_active_apf_mode: Enable active APF mode flag
  * @dhcp_config_setsuspend: Enable when DHCP in progress and get setsuspend cmd
  */
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+struct hdd_injection_ctx;
+#endif
+
 struct hdd_adapter {
 	uint32_t magic;
 	qdf_list_node_t node;
@@ -1679,6 +1683,9 @@ struct hdd_adapter {
 #endif
 	bool enable_active_apf_mode;
 	bool dhcp_config_setsuspend;
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	struct hdd_injection_ctx *injection_ctx;
+#endif
 };
 
 #define WLAN_HDD_GET_STATION_CTX_PTR(link_info) (&(link_info)->session.station)

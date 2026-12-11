@@ -31,15 +31,32 @@
 int hdd_enable_monitor_mode(struct net_device *dev)
 {
 	void *soc = cds_get_context(QDF_MODULE_ID_SOC);
+	struct hdd_adapter *adapter;
+	QDF_STATUS status;
 	uint8_t vdev_id;
 
 	hdd_enter_dev(dev);
 
-	vdev_id = cdp_get_mon_vdev_from_pdev(soc, OL_TXRX_PDEV_ID);
-	if (vdev_id < 0)
+	if (!soc)
 		return -EINVAL;
 
-	return cdp_set_monitor_mode(soc, vdev_id, false);
+	adapter = netdev_priv(dev);
+	if (!adapter || !adapter->deflink)
+		return -EINVAL;
+
+	vdev_id = adapter->deflink->vdev_id;
+	status = cdp_set_monitor_mode(soc, vdev_id, false);
+	/*
+	 * DP rejects a second enable with E_RESOURCES without installing
+	 * monitor filters. Reset and re-enable so filters are applied to
+	 * this vdev (otherwise RX packets never reach the netdev).
+	 */
+	if (status == QDF_STATUS_E_RESOURCES) {
+		cdp_reset_monitor_mode(soc, OL_TXRX_PDEV_ID, false);
+		status = cdp_set_monitor_mode(soc, vdev_id, false);
+	}
+
+	return qdf_status_to_os_return(status);
 }
 
 int hdd_disable_monitor_mode(void)

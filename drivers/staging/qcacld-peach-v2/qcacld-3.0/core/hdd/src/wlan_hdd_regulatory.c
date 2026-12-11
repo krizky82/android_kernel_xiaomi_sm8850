@@ -29,6 +29,7 @@
 #include <wlan_osif_priv.h>
 #include "wlan_hdd_regulatory.h"
 #include <wlan_reg_ucfg_api.h>
+#include <wlan_reg_services_api.h>
 #include "cds_regdomain.h"
 #include "cds_utils.h"
 #include "pld_common.h"
@@ -42,6 +43,51 @@
 #include "wlan_mlo_mgr_public_api.h"
 #include <wlan_cfg80211.h>
 #include <nan_ucfg_api.h>
+
+/* Defined in umac/regulatory/core/src/reg_build_chan_list.c */
+extern bool unlock_all_channels;
+
+/* Defined in wlan_hdd_main.c */
+void hdd_apply_all_channels_regdomain(struct wiphy *wiphy);
+void hdd_allchan_refresh_trigger(void);
+
+/* Re-apply the permissive regdomain after Android's country update finishes:
+ * doing it inside the notifier races with the in-flight cfg80211 request. */
+static struct delayed_work allchan_regd_work;
+static struct wiphy *allchan_wiphy;
+static struct hdd_context *allchan_hdd_ctx;
+static bool allchan_restore_pending;
+
+static void hdd_allchan_regd_work_handler(struct work_struct *work)
+{
+	if (!allchan_wiphy)
+		return;
+
+	if (!unlock_all_channels) {
+		/* Restore cfg80211's country-derived regdomain by re-driving
+		 * a country update through the normal regulatory path. */
+		if (allchan_restore_pending && allchan_hdd_ctx &&
+		    allchan_hdd_ctx->pdev) {
+			allchan_restore_pending = false;
+			wlan_reg_refresh_current_chan_list(allchan_hdd_ctx->pdev);
+			hdd_apply_all_channels_regdomain(allchan_wiphy);
+		}
+		return;
+	}
+
+	if (allchan_hdd_ctx && allchan_hdd_ctx->pdev)
+		wlan_reg_refresh_current_chan_list(allchan_hdd_ctx->pdev);
+
+	hdd_apply_all_channels_regdomain(allchan_wiphy);
+}
+
+void hdd_allchan_refresh_trigger(void)
+{
+	if (!unlock_all_channels)
+		allchan_restore_pending = true;
+	if (allchan_wiphy)
+		schedule_delayed_work(&allchan_regd_work, msecs_to_jiffies(100));
+}
 
 #define REG_RULE_2412_2462    REG_RULE(2412-10, 2462+10, 40, 0, 20, 0)
 
@@ -1146,6 +1192,10 @@ void hdd_reg_notifier(struct wiphy *wiphy,
 		hdd_ctx->is_regulatory_update_in_progress = false;
 		qdf_mutex_release(&hdd_ctx->regulatory_status_lock);
 	}
+
+	/* Re-assert the unrestricted regdomain after any country update. */
+	allchan_wiphy = wiphy;
+	schedule_delayed_work(&allchan_regd_work, msecs_to_jiffies(500));
 }
 #else
 void hdd_reg_notifier(struct wiphy *wiphy,
@@ -1260,6 +1310,10 @@ void hdd_reg_notifier(struct wiphy *wiphy,
 	default:
 		break;
 	}
+
+	/* Re-assert the unrestricted regdomain after any country update. */
+	allchan_wiphy = wiphy;
+	schedule_delayed_work(&allchan_regd_work, msecs_to_jiffies(500));
 }
 #endif
 
@@ -2110,6 +2164,9 @@ static void hdd_country_change_work_handle(void *arg)
 		__hdd_country_change_work_handle(hdd_ctx);
 
 	osif_psoc_sync_op_stop(psoc_sync);
+
+	allchan_wiphy = hdd_ctx->wiphy;
+	schedule_delayed_work(&allchan_regd_work, msecs_to_jiffies(500));
 }
 
 static void hdd_regulatory_dyn_cbk(struct wlan_objmgr_psoc *psoc,
@@ -2170,6 +2227,10 @@ sync_chanlist:
 
 	hdd_config_tdls_with_band_switch(hdd_ctx);
 	qdf_sched_work(0, &hdd_ctx->country_change_work);
+
+	/* Re-assert the permissive regdomain after this channel-list update. */
+	allchan_wiphy = wiphy;
+	schedule_delayed_work(&allchan_regd_work, msecs_to_jiffies(500));
 }
 
 int hdd_update_regulatory_config(struct hdd_context *hdd_ctx)
@@ -2211,6 +2272,10 @@ int hdd_regulatory_init(struct hdd_context *hdd_ctx, struct wiphy *wiphy)
 	if (!cur_chan_list) {
 		return -ENOMEM;
 	}
+
+	INIT_DELAYED_WORK(&allchan_regd_work, hdd_allchan_regd_work_handler);
+	allchan_wiphy = wiphy;
+	allchan_hdd_ctx = hdd_ctx;
 
 	qdf_create_work(0, &hdd_ctx->country_change_work,
 			hdd_country_change_work_handle, hdd_ctx);
@@ -2291,6 +2356,9 @@ void hdd_deinit_regulatory_update_event(struct hdd_context *hdd_ctx)
 
 void hdd_regulatory_deinit(struct hdd_context *hdd_ctx)
 {
+	cancel_delayed_work_sync(&allchan_regd_work);
+	allchan_wiphy = NULL;
+	allchan_hdd_ctx = NULL;
 	qdf_flush_work(&hdd_ctx->country_change_work);
 	qdf_destroy_work(0, &hdd_ctx->country_change_work);
 }

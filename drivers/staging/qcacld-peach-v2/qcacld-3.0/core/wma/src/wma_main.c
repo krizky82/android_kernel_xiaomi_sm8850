@@ -28,6 +28,7 @@
 
 #include "wma.h"
 #include "wma_api.h"
+#include "wma_frame_inject.h"
 #include "cds_api.h"
 #include "wmi_unified_api.h"
 #include "wlan_qct_sys.h"
@@ -4226,6 +4227,11 @@ QDF_STATUS wma_open(struct wlan_objmgr_psoc *psoc,
 	wma_register_mws_coex_events(wma_handle);
 	wma_register_passthru_events(wma_handle);
 	wma_trace_init();
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	/* Paired with wma_deinit_injection_queue() in wma_close(). */
+	if (QDF_IS_STATUS_ERROR(wma_init_injection_queue(wma_handle)))
+		wma_err("wma injection queue init failed");
+#endif
 	return QDF_STATUS_SUCCESS;
 
 err_dbglog_init:
@@ -5220,6 +5226,9 @@ QDF_STATUS wma_close(void)
 	if (wmi_validate_handle(wmi_handle))
 		return QDF_STATUS_E_INVAL;
 
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	wma_deinit_injection_queue(wma_handle);
+#endif
 	if (!wlan_pmo_no_op_on_page_fault(wma_handle->psoc))
 		wma_deinit_pagefault_wakeup_history(wma_handle);
 

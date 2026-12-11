@@ -1133,7 +1133,7 @@ enum wlan_epcs_frame {
 	"monitor_mode_concurrency", \
 	MONITOR_MODE_CONC_NO_SUPPORT, \
 	MONITOR_MODE_CONC_MAX, \
-	MONITOR_MODE_CONC_NO_SUPPORT, \
+	MONITOR_MODE_CONC_STA_SCAN_MON, \
 	CFG_VALUE_OR_DEFAULT, \
 	"Monitor mode concurrency supported")
 

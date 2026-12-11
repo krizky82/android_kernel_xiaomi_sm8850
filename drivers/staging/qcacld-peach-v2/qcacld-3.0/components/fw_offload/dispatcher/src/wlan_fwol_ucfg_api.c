@@ -1222,10 +1222,13 @@ QDF_STATUS ucfg_fwol_send_get_thermal_stats_cmd(struct wlan_objmgr_psoc *psoc,
 
 	if (!thermal_temp.therm_stats_offset ||
 	    !cap_info.fw_thermal_stats_cap) {
-		fwol_err("Command Disabled in Ini gThermalStatsTempOffset %d or not enabled in FW %d",
-			 thermal_temp.therm_stats_offset,
-			 cap_info.fw_thermal_stats_cap);
-		return QDF_STATUS_E_INVAL;
+		/* Not an invalid request: the feature is disabled in INI or
+		 * unsupported by this firmware. Callers must treat this as
+		 * "not supported", not as a failed command. */
+		fwol_debug("Thermal stats disabled: ini offset %d FW cap %d",
+			   thermal_temp.therm_stats_offset,
+			   cap_info.fw_thermal_stats_cap);
+		return QDF_STATUS_E_NOSUPPORT;
 	}
 
 	/* Registering Callback for the Request command */
@@ -1240,7 +1243,7 @@ QDF_STATUS ucfg_fwol_send_get_thermal_stats_cmd(struct wlan_objmgr_psoc *psoc,
 		status = tx_ops->get_thermal_stats(psoc, req_type,
 					thermal_temp.therm_stats_offset);
 	else
-		status = QDF_STATUS_E_INVAL;
+		status = QDF_STATUS_E_NOSUPPORT;
 
 	return status;
 }

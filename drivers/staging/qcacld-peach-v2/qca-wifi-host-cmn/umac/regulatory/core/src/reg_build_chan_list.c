@@ -38,6 +38,7 @@
 #include <qdf_platform.h>
 #include <wlan_reg_services_api.h>
 #include <wlan_objmgr_vdev_obj.h>
+#include <linux/module.h>
 #ifdef CONFIG_REG_CLIENT
 #include "wlan_mlme_api.h"
 #endif
@@ -45,6 +46,66 @@
 #define MAX_PWR_FCC_CHAN_12 8
 #define MAX_PWR_FCC_CHAN_13 2
 #define CHAN_144_CENT_FREQ 5720
+
+/* NetHunter-style bypass: expose every channel regardless of region rules.
+ * Toggle at runtime with:
+ *   echo 0|1 > /sys/module/qca_cld3_peach_v2/parameters/unlock_all_channels
+ * Applied on the next regulatory channel-list recompute (module reload or
+ * country change also applies it immediately). */
+bool unlock_all_channels = 1;
+
+/* Implemented in core/hdd/src/wlan_hdd_regulatory.c: schedules a refresh
+ * so a runtime change takes effect without reloading the module. */
+extern void hdd_allchan_refresh_trigger(void);
+
+static int unlock_all_channels_set(const char *val,
+				   const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		hdd_allchan_refresh_trigger();
+	return ret;
+}
+
+static const struct kernel_param_ops unlock_all_channels_ops = {
+	.set = unlock_all_channels_set,
+	.get = param_get_bool,
+};
+
+module_param_cb(unlock_all_channels, &unlock_all_channels_ops,
+		&unlock_all_channels, 0644);
+MODULE_PARM_DESC(unlock_all_channels,
+		 "Bypass regulatory channel restrictions (default: 1)");
+
+static void reg_unlock_all_channels(struct regulatory_channel *chan_list)
+{
+	uint32_t i;
+
+	for (i = 0; i < NUM_CHANNELS; i++) {
+		struct regulatory_channel *chan = &chan_list[i];
+
+		if (!chan->center_freq)
+			continue;
+
+		chan->chan_flags &= ~(REGULATORY_CHAN_DISABLED |
+				      REGULATORY_CHAN_NO_IR |
+				      REGULATORY_CHAN_RADAR |
+				      REGULATORY_CHAN_NO_OFDM |
+				      REGULATORY_CHAN_INDOOR_ONLY |
+				      REGULATORY_CHAN_NO_HT40 |
+				      REGULATORY_CHAN_NO_80MHZ |
+				      REGULATORY_CHAN_NO_160MHZ |
+				      REGULATORY_CHAN_NO_20MHZ |
+				      REGULATORY_CHAN_NO_10MHZ |
+				      REGULATORY_CHAN_INVALID |
+				      REGULATORY_CHAN_AFC |
+				      REGULATORY_CHAN_AFC_NOT_DONE);
+		chan->state = CHANNEL_STATE_ENABLE;
+		chan->nol_chan = false;
+		chan->nol_history = false;
+	}
+}
 
 /**
  * reg_init_chan() - Initialize the channel list from the channel_map global
@@ -3571,6 +3632,12 @@ void reg_compute_pdev_current_chan_list(struct wlan_regulatory_pdev_priv_obj
 	reg_modify_sec_chan_list_for_6g_edge_chan(pdev_priv_obj);
 
 	reg_disable_enable_opclass_channels(pdev_priv_obj);
+
+	if (unlock_all_channels) {
+		/* Must run last: re-enable everything after all regional filters. */
+		reg_unlock_all_channels(pdev_priv_obj->cur_chan_list);
+		reg_unlock_all_channels(pdev_priv_obj->secondary_cur_chan_list);
+	}
 }
 
 void reg_reset_reg_rules(struct reg_rule_info *reg_rules)

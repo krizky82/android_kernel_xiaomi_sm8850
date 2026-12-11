@@ -344,8 +344,10 @@ static struct wma_target_req *wma_find_req(tp_wma_handle wma,
 
 	qdf_spin_unlock_bh(&wma->wma_hold_req_q_lock);
 	if (!found) {
-		wma_err("target request not found for vdev_id %d type %d",
-			 vdev_id, type);
+		/* Duplicate/late events legitimately have no pending request;
+		 * callers that require one log their own error. */
+		wma_debug("target request not found for vdev_id %d type %d",
+			  vdev_id, type);
 		return NULL;
 	}
 
@@ -4043,9 +4045,15 @@ int wma_peer_assoc_conf_handler(void *handle, uint8_t *cmd_param_info,
 			       WMA_PEER_ASSOC_CNF_START, NULL);
 
 	if (!req_msg) {
-		wma_err("Failed to lookup request message for vdev %d",
-			event->vdev_id);
-		return -EINVAL;
+		/*
+		 * Firmware can send confirmations per MLO link vdev, and may
+		 * send one after the request timed out. The association is
+		 * already complete in that case; ignore the stale/duplicate
+		 * confirmation instead of reporting an error.
+		 */
+		wma_debug("No pending peer assoc request for vdev %d, ignoring conf",
+			  event->vdev_id);
+		return 0;
 	}
 
 	qdf_mc_timer_stop(&req_msg->event_timeout);
@@ -5442,10 +5450,32 @@ QDF_STATUS wma_send_peer_assoc_req(struct bss_params *add_bss)
 
 	add_bss->staContext.no_ptk_4_way = add_bss->no_ptk_4_way;
 
+	/*
+	 * Create the hold request before sending the assoc command: firmware
+	 * can respond immediately (and per MLO link), so a request created
+	 * after the send can miss the confirmation entirely.
+	 */
+	if (!wmi_service_enabled(wma->wmi_handle,
+				 wmi_service_peer_assoc_conf)) {
+		wma_debug("WMI_SERVICE_PEER_ASSOC_CONF not enabled");
+		goto send_resp;
+	}
+
+	msg = wma_fill_hold_req(wma, vdev_id, WMA_ADD_BSS_REQ,
+				WMA_PEER_ASSOC_CNF_START, NULL,
+				NULL, WMA_PEER_ASSOC_TIMEOUT);
+	if (!msg) {
+		wma_err("Failed to allocate request for vdev_id %d", vdev_id);
+		wma_remove_req(wma, vdev_id, WMA_PEER_ASSOC_CNF_START);
+		status = QDF_STATUS_E_FAILURE;
+		goto send_resp;
+	}
+
 	status = wma_send_peer_assoc(wma, add_bss->nwType,
 				     &add_bss->staContext);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		wma_err("Failed to send peer assoc status:%d", status);
+		wma_remove_req(wma, vdev_id, WMA_PEER_ASSOC_CNF_START);
 		goto send_resp;
 	}
 
@@ -5471,6 +5501,7 @@ QDF_STATUS wma_send_peer_assoc_req(struct bss_params *add_bss)
 	mlme_obj = wlan_vdev_mlme_get_cmpt_obj(iface->vdev);
 	if (!mlme_obj) {
 		wma_err("Failed to mlme obj");
+		wma_remove_req(wma, vdev_id, WMA_PEER_ASSOC_CNF_START);
 		status = QDF_STATUS_E_FAILURE;
 		goto send_resp;
 	}
@@ -5482,22 +5513,6 @@ QDF_STATUS wma_send_peer_assoc_req(struct bss_params *add_bss)
 		     add_bss->bssId, QDF_MAC_ADDR_SIZE);
 
 	wma_save_bss_params(wma, add_bss);
-
-	if (!wmi_service_enabled(wma->wmi_handle,
-				 wmi_service_peer_assoc_conf)) {
-		wma_debug("WMI_SERVICE_PEER_ASSOC_CONF not enabled");
-		goto send_resp;
-	}
-
-	msg = wma_fill_hold_req(wma, vdev_id, WMA_ADD_BSS_REQ,
-				WMA_PEER_ASSOC_CNF_START, NULL,
-				NULL, WMA_PEER_ASSOC_TIMEOUT);
-	if (!msg) {
-		wma_err("Failed to allocate request for vdev_id %d", vdev_id);
-		wma_remove_req(wma, vdev_id, WMA_PEER_ASSOC_CNF_START);
-		status = QDF_STATUS_E_FAILURE;
-		goto send_resp;
-	}
 
 	return QDF_STATUS_SUCCESS;
 

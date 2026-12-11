@@ -1641,6 +1641,20 @@ QDF_STATUS wlan_hdd_init_mon_link(struct hdd_context *hdd_ctx,
 
 	hdd_objmgr_put_vdev_by_user(vdev, WLAN_DP_ID);
 
+	/*
+	 * Create the PE monitor session before registering the DP peer so
+	 * received frames always have a session to be delivered to.
+	 */
+	qdf_status = sme_create_pe_session(hdd_ctx->mac_handle,
+					   sta_desc.peer_addr.bytes,
+					   link_info->vdev_id,
+					   QDF_MONITOR_MODE);
+	if (QDF_STATUS_SUCCESS != qdf_status) {
+		hdd_err("sme_create_pe_session() failed to register. Status= %d [0x%08X]",
+			qdf_status, qdf_status);
+		return qdf_status;
+	}
+
 	/* peer is created wma_vdev_attach->wma_create_peer */
 	qdf_status = cdp_peer_register(soc, OL_TXRX_PDEV_ID, &sta_desc);
 	if (QDF_STATUS_SUCCESS != qdf_status) {
@@ -1649,15 +1663,7 @@ QDF_STATUS wlan_hdd_init_mon_link(struct hdd_context *hdd_ctx,
 		return qdf_status;
 	}
 
-	qdf_status = sme_create_pe_session(hdd_ctx->mac_handle,
-					   sta_desc.peer_addr.bytes,
-					   link_info->vdev_id,
-					   QDF_MONITOR_MODE);
-	if (QDF_STATUS_SUCCESS != qdf_status) {
-		hdd_err("sme_create_mon_session() failed to register. Status= %d [0x%08X]",
-			qdf_status, qdf_status);
-	}
-	return qdf_status;
+	return QDF_STATUS_SUCCESS;
 }
 
 int hdd_set_mon_rx_cb(struct net_device *dev)

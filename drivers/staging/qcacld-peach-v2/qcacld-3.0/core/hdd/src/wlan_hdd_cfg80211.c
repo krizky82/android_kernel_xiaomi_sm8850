@@ -118,6 +118,7 @@
 #include <wlan_hdd_bss_transition.h>
 #include <wlan_hdd_concurrency_matrix.h>
 #include <wlan_hdd_p2p_listen_offload.h>
+#include "wlan_hdd_frame_inject.h"
 #include <wlan_hdd_rssi_monitor.h>
 #include <wlan_hdd_sap_cond_chan_switch.h>
 #include <wlan_hdd_station_info.h>
@@ -24965,6 +24966,16 @@ const struct nla_policy wlan_hdd_action_oui_ext_policy[
 						.type = NLA_NESTED},
 };
 
+
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+static const struct nla_policy hdd_frame_inject_policy[HDD_FRAME_INJECT_ATTR_MAX + 1] = {
+	[HDD_FRAME_INJECT_ATTR_FRAME_DATA] = { .type = NLA_BINARY },
+	[HDD_FRAME_INJECT_ATTR_FRAME_LEN]  = { .type = NLA_U32 },
+	[HDD_FRAME_INJECT_ATTR_TX_FLAGS]   = { .type = NLA_U32 },
+	[HDD_FRAME_INJECT_ATTR_RETRY_COUNT]= { .type = NLA_U8 },
+	[HDD_FRAME_INJECT_ATTR_TX_RATE]    = { .type = NLA_U32 },
+};
+#endif
 const struct nla_policy wlan_hdd_cfg80211_set_action_oui_policy[
 			 QCA_WLAN_VENDOR_ATTR_FEATURE_CONFIG_MAX + 1] = {
 	[QCA_WLAN_VENDOR_ATTR_FEATURE_CONFIG_INVALID] = {.type = NLA_U8},
@@ -25018,6 +25029,9 @@ const struct wiphy_vendor_command hdd_wiphy_vendor_commands[] = {
 	},
 
 	FEATURE_EXTSCAN_VENDOR_COMMANDS
+#ifdef FEATURE_FRAME_INJECTION_SUPPORT
+	FEATURE_FRAME_INJECTION_VENDOR_COMMANDS
+#endif
 
 	FEATURE_LL_STATS_VENDOR_COMMANDS
 

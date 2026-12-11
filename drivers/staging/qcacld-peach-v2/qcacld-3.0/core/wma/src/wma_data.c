@@ -25,6 +25,7 @@
 /* Header files */
 
 #include "wma.h"
+#include "wma_frame_inject.h"
 #include "enet.h"
 #include "wma_api.h"
 #include "cds_api.h"
@@ -1366,6 +1367,14 @@ wma_mgmt_tx_ack_comp_hdlr(void *wma_context, qdf_nbuf_t netbuf, int32_t status)
 	uint8_t vdev_id;
 
 	desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(netbuf);
+
+	if (WMA_IS_INJECTION_DESC_ID(desc_id)) {
+		wma_handle_injection_fw_response(wma_handle, desc_id,
+						 (uint32_t)status);
+		qdf_nbuf_free(netbuf);
+		return;
+	}
+
 	vdev_id = mgmt_txrx_get_vdev_id(pdev, desc_id);
 
 	mgmt_params.vdev_id = vdev_id;
@@ -1387,11 +1396,16 @@ wma_mgmt_tx_dload_comp_hldr(void *wma_context, qdf_nbuf_t netbuf,
 			    int32_t status)
 {
 	QDF_STATUS qdf_status = QDF_STATUS_SUCCESS;
+	uint16_t desc_id;
 
 	tp_wma_handle wma_handle = (tp_wma_handle) wma_context;
 	void *mac_context = wma_handle->mac_context;
 
 	wma_debug("Tx Complete Status %d", status);
+
+	desc_id = QDF_NBUF_CB_MGMT_TXRX_DESC_ID(netbuf);
+	if (WMA_IS_INJECTION_DESC_ID(desc_id))
+		return;
 
 	if (!wma_handle->tx_frm_download_comp_cb) {
 		wma_err("Tx Complete Cb not registered by umac");
@@ -2218,10 +2232,10 @@ static void wma_update_tx_send_params(struct tx_send_params *tx_param,
  *
  * return: true if send as agnostic.
  */
-static bool wma_is_mlo_link_agnostic(struct wlan_objmgr_vdev *vdev,
-				     uint8_t *dest_addr, eFrameType frmType,
-				     uint8_t subType,
-				     uint16_t action)
+bool wma_is_mlo_link_agnostic(struct wlan_objmgr_vdev *vdev,
+			      uint8_t *dest_addr, eFrameType frmType,
+			      uint8_t subType,
+			      uint16_t action)
 {
 	bool mlo_link_agnostic = false;
 

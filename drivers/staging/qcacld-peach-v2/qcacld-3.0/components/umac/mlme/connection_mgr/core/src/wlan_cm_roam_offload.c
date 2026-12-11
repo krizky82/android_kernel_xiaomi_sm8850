@@ -5061,6 +5061,31 @@ cm_roam_switch_to_rso_enable(struct wlan_objmgr_pdev *pdev,
 			return QDF_STATUS_SUCCESS;
 		}
 
+		/*
+		 * On an MLD association vdev the link vdevs may still be
+		 * syncing (or a link switch in progress). A full RSO START
+		 * issued here is rejected by firmware; defer it and let the
+		 * roam completion / link-switch recovery path re-request it.
+		 */
+		if (wlan_vdev_mlme_get_is_mlo_vdev(psoc, vdev_id)) {
+			struct wlan_objmgr_vdev *assoc_vdev =
+				wlan_objmgr_get_vdev_by_id_from_psoc(
+					psoc, vdev_id, WLAN_MLME_CM_ID);
+
+			if (assoc_vdev) {
+				if (mlo_mgr_is_link_switch_in_progress(assoc_vdev) ||
+				    !mlo_check_if_all_vdev_up(assoc_vdev)) {
+					mlme_debug("MLO ROAM: defer RSO enable on assoc vdev %d",
+						   vdev_id);
+					wlan_objmgr_vdev_release_ref(assoc_vdev,
+							     WLAN_MLME_CM_ID);
+					return QDF_STATUS_SUCCESS;
+				}
+				wlan_objmgr_vdev_release_ref(assoc_vdev,
+							     WLAN_MLME_CM_ID);
+			}
+		}
+
 		break;
 	default:
 		return QDF_STATUS_SUCCESS;
@@ -5080,6 +5105,12 @@ cm_roam_switch_to_rso_enable(struct wlan_objmgr_pdev *pdev,
 	status = cm_roam_send_rso_cmd(psoc, vdev_id, rso_command, reason);
 	if (QDF_IS_STATUS_ERROR(status)) {
 		mlme_err("ROAM: vdev:%d RSO start failed", vdev_id);
+		/*
+		 * Do not leave the state machine wedged in SYNCH_IN_PROG;
+		 * the next enable request must be allowed to send a fresh
+		 * START rather than being rejected as an invalid transition.
+		 */
+		mlme_set_roam_state(psoc, vdev_id, WLAN_ROAM_RSO_STOPPED);
 		return status;
 	}
 	mlme_set_roam_state(psoc, vdev_id, WLAN_ROAM_RSO_ENABLED);

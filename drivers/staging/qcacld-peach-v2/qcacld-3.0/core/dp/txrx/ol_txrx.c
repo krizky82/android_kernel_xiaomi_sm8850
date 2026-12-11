@@ -877,6 +877,11 @@ ol_txrx_pdev_attach(ol_txrx_soc_handle soc,
 		status = QDF_STATUS_E_NOMEM;
 		goto fail0;
 	}
+	/*
+	 * Ensure a deterministic default before the WMI service bitmap is
+	 * available; flow-control setup uses this to decide pool creation.
+	 */
+	pdev->is_mgmt_over_wmi_enabled = 0;
 
 	/* init LL/HL cfg here */
 	pdev->cfg.is_high_latency = ol_cfg_is_high_latency(cfg_pdev);

@@ -852,6 +852,15 @@ QDF_STATUS wlan_reg_get_current_chan_list(struct wlan_objmgr_pdev *pdev,
 		struct regulatory_channel *chan_list);
 
 /**
+ * wlan_reg_refresh_current_chan_list() - recompute the pdev channel list
+ * @pdev: pdev pointer
+ *
+ * Re-runs all regulatory channel filters (including the all-channels
+ * unlock) on the current master list.
+ */
+void wlan_reg_refresh_current_chan_list(struct wlan_objmgr_pdev *pdev);
+
+/**
  * wlan_reg_is_freq_enabled() - Checks if the given frequency is enabled on the
  * given power mode or not. If the frequency is not a 6G frequency then the
  * input power mode is ignored and only current channel list is searched.

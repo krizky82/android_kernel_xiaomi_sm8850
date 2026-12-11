@@ -21365,18 +21365,13 @@ extract_roam_trigger_stats_tlv(wmi_unified_t wmi_handle, void *evt_buf,
 		return QDF_STATUS_E_FAILURE;
 	}
 
-	if (!param_buf->roam_result || idx >= param_buf->num_roam_result) {
-		wmi_err("roam_result or idx error.%u", idx);
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	if (!param_buf->roam_scan_info ||
-	    idx >= param_buf->num_roam_scan_info) {
-		wmi_err("roam_scan_info or idx error.%u", idx);
-		return QDF_STATUS_E_FAILURE;
-	}
-
-	trig->present = true;
+	/*
+	 * WMI_ROAM_STATS_EVENTID is also emitted for BTM/WTC frames when no
+	 * roam scan happened (roam_scan_trigger_count == 0). Such events carry
+	 * trigger reason / roam message TLVs but no roam_result or scan_info.
+	 * Those TLVs are optional here; only guard the actual dereferences.
+	 */
+	trig->present = false;
 
 	db2dbm_enable = wmi_service_enabled(wmi_handle,
 					    wmi_service_hw_db2dbm_support);
@@ -21392,6 +21387,9 @@ extract_roam_trigger_stats_tlv(wmi_unified_t wmi_handle, void *evt_buf,
 	if (param_buf->roam_trigger_reason &&
 	    idx < param_buf->num_roam_trigger_reason)
 		src_data = &param_buf->roam_trigger_reason[idx];
+
+	if (cmn_data || src_data)
+		trig->present = true;
 
 	if (cmn_data) {
 		trig_reason = cmn_data->trigger_reason;
@@ -21421,7 +21419,8 @@ extract_roam_trigger_stats_tlv(wmi_unified_t wmi_handle, void *evt_buf,
 	    idx < param_buf->num_roam_trigger_rssi)
 		rssi_data = &param_buf->roam_trigger_rssi[idx];
 
-	if (param_buf->roam_result) {
+	if (param_buf->roam_result &&
+	    idx < param_buf->num_roam_result) {
 		roam_result = &param_buf->roam_result[idx];
 
 		if (roam_result) {
