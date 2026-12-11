@@ -1562,7 +1562,9 @@ static int i2c_register_adapter(struct i2c_adapter *adap)
 	res = device_add(&adap->dev);
 	if (res) {
 		pr_err("adapter '%s': can't register device (%d)\n", adap->name, res);
+		init_completion(&adap->dev_released);
 		put_device(&adap->dev);
+		wait_for_completion(&adap->dev_released);
 		goto out_list;
 	}
 
@@ -1756,6 +1758,9 @@ void i2c_del_adapter(struct i2c_adapter *adap)
 		pr_debug("attempting to delete unregistered adapter [%s]\n", adap->name);
 		return;
 	}
+
+	/* This drains any in-flight writers of new clients. */
+	device_remove_file(&adap->dev, &dev_attr_new_device);
 
 	i2c_acpi_remove_space_handler(adap);
 	/* Tell drivers about this removal */

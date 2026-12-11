@@ -14,7 +14,10 @@
 #define MEMCG_LEVEL_MAX	3
 #endif
 
+#define MEMCG_CTRL_MAGIC	0x4d435452U /* "MCTR" */
+
 struct memcg_ctrl {
+	u32 magic;
 	struct mem_cgroup *memcg;
 
 	char name[MEMCG_NAME_LEN_MAX];

@@ -168,6 +168,22 @@ static inline int driver_match_device(const struct device_driver *drv,
 	return drv->bus->match ? drv->bus->match(dev, drv) : 1;
 }
 
+/*
+ * Only USB interfaces need their parent locked while they are probed or
+ * removed, and only they are guaranteed to hold a reference on that parent.
+ * Taking the parent lock for any other device on the bus can touch a parent
+ * that has already been freed. Upstream expresses this with a flag in struct
+ * device_type; that layout is shared with prebuilt vendor modules here, so the
+ * USB interface type is recognised by name while bus->need_parent_lock marks
+ * the bus.
+ */
+static inline bool dev_needs_parent_lock(const struct device *dev)
+{
+	return dev->parent && dev->bus && dev->bus->need_parent_lock &&
+	       dev->type && dev->type->name &&
+	       !strcmp(dev->type->name, "usb_interface");
+}
+
 static inline void dev_sync_state(struct device *dev)
 {
 	if (dev->bus->sync_state)

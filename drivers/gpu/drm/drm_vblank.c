@@ -1459,6 +1459,20 @@ void drm_crtc_set_max_vblank_count(struct drm_crtc *crtc,
 	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
 
 	drm_WARN_ON(dev, dev->max_vblank_count);
+
+	/*
+	 * The vendor msm_drm module can disable a CRTC without calling
+	 * drm_crtc_vblank_off() (seen when leaving the low power panel mode),
+	 * so vblank is still on when the CRTC is enabled again. Do the missing
+	 * off now: it sends pending events, disables the interrupt and saves
+	 * the count before the maximum changes. The caller turns vblank back
+	 * on with drm_crtc_vblank_on().
+	 */
+	if (!READ_ONCE(vblank->inmodeset)) {
+		drm_info_once(dev, "CRTC %u: vblank left on by the last disable, turning it off\n",
+			      drm_crtc_index(crtc));
+		drm_crtc_vblank_off(crtc);
+	}
 	drm_WARN_ON(dev, !READ_ONCE(vblank->inmodeset));
 
 	vblank->max_vblank_count = max_vblank_count;

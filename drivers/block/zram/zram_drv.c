@@ -46,6 +46,7 @@
 #include "internal.h"
 #if defined(CONFIG_XRING_ZRAM_MEMCG) && defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
 #include "zgroup.h"
+#include "ilist.h"
 #endif
 #endif
 
@@ -1895,7 +1896,7 @@ static ssize_t read_block_state(struct file *file, char __user *buf,
 	char *kbuf;
 	ssize_t index, written = 0;
 	struct zram *zram = file->private_data;
-	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
+	unsigned long nr_pages;
 	struct timespec64 ts;
 
 	kbuf = kvmalloc(count, GFP_KERNEL);
@@ -1908,6 +1909,8 @@ static ssize_t read_block_state(struct file *file, char __user *buf,
 		kvfree(kbuf);
 		return -EINVAL;
 	}
+
+	nr_pages = zram->disksize >> PAGE_SHIFT;
 
 	for (index = *ppos; index < nr_pages; index++) {
 		int copied;
@@ -2130,6 +2133,13 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
+	/* Arunika: live compressors point into zram->params, see disksize_store() */
+	down_write(&zram->init_lock);
+	if (init_done(zram)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
 	/* Lookup priority by algorithm name */
 	if (algo) {
 		s32 p;
@@ -2146,10 +2156,14 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
-	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS)
-		return -EINVAL;
+	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	ret = comp_params_store(zram, prio, level, dict_path);
+out:
+	up_write(&zram->init_lock);
 	return ret ? ret : len;
 }
 
@@ -3227,7 +3241,7 @@ static ssize_t recompress_store(struct device *dev,
 }
 
 #if defined(CONFIG_XRING_ZRAM_MEMCG_WRITEBACK)
-int zram_recompd_idle_pass(bool recompress)
+int zram_recompd_idle_pass(bool recompress, u32 threshold)
 {
 	struct zram *zram;
 	int id = 0, ret = 0;
@@ -3247,11 +3261,12 @@ int zram_recompd_idle_pass(bool recompress)
 
 		if (init_done(zram) && zram->num_active_comps > 1) {
 			if (recompress)
-				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, 0,
+				err = zram_recompress_locked(zram, RECOMPRESS_IDLE, threshold,
 							     ZRAM_SECONDARY_COMP,
 							     zram->num_active_comps,
 							     NULL, ULLONG_MAX);
-			if (err == -EAGAIN || err == -EINTR)
+			/* -ENOMEM too: keep the idle marks and retry soon */
+			if (err == -EAGAIN || err == -EINTR || err == -ENOMEM)
 				ret = ret ?: err;
 			else
 				mark_idle(zram, 0);
@@ -3274,41 +3289,63 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 	struct zram *zram = zgroup->zram;
 	u64 num_recomp_pages = ULLONG_MAX;
 	u32 prio = ZRAM_SECONDARY_COMP, prio_max, old_prio;
-	unsigned long index;
+	u32 i;
 	struct page *page;
 	long done = 0;
 	int err = 0, nomem = 0;
 
 	if (!gid || gid >= zgroup->nr_grps)
 		return -EINVAL;
+	/* not -EINVAL: recompd must retry once the threshold is corrected */
 	if (threshold >= huge_class_size)
-		return -EINVAL;
+		return -ERANGE;
+
+	/* trylock avoids AB-BA deadlock with zram_reset_device (init_lock -> zgroup_rwsem) */
+	if (!down_read_trylock(&zram->init_lock))
+		return -EAGAIN;
+
+	if (!init_done(zram)) {
+		err = -EINVAL;
+		goto out_unlock;
+	}
 	prio_max = min_t(u32, ZRAM_MAX_COMPS, READ_ONCE(zram->num_active_comps));
-	if (prio >= prio_max)
-		return -EINVAL;		/* no secondary algorithm */
+	if (prio >= prio_max) {
+		err = -EINVAL;		/* no secondary algorithm */
+		goto out_unlock;
+	}
 	if (atomic_read(&zgroup->stats[gid].obj_pages) <= 0)
-		return 0;
+		goto out_unlock;
 
 	/* no concurrent writeback/recompress (same rule as recompress_store) */
-	if (atomic_xchg(&zram->pp_in_progress, 1))
-		return -EAGAIN;
+	if (atomic_xchg(&zram->pp_in_progress, 1)) {
+		err = -EAGAIN;
+		goto out_unlock;
+	}
 
 	page = alloc_page(GFP_KERNEL);
 	if (!page) {
 		err = -ENOMEM;
-		goto out;
+		goto out_pp;
 	}
 
-	for (index = 0; index < zgroup->nr_objs; index++) {
-		if (!(index & 4095)) {
+	/*
+	 * Scan the slot owner array. Walking zgroup's per-gid ilist would
+	 * hold its bit spinlock, with preemption off, for the whole memcg.
+	 */
+	for (i = 0; i < zgroup->nr_objs; ) {
+		u32 index = i;
+
+		if (!(i & 4095)) {
 			cond_resched();
 			if (zram_pp_should_stop()) {
 				err = -EINTR;
 				break;
 			}
 		}
-		if (READ_ONCE(zgroup->memcg_ids[index]) != gid)
+		if (READ_ONCE(zgroup->memcg_ids[index]) != gid) {
+			i++;
 			continue;
+		}
 
 		zram_slot_lock(zram, index);
 		if (zram_allocated(zram, index) &&
@@ -3332,16 +3369,18 @@ long zram_recompress_gid(struct zram_group *zgroup, unsigned short gid,
 			nomem++;
 			err = 0;
 			msleep(20);
-			index--;
-			continue;
+			continue;	/* retry same i without unsigned wrap */
 		}
 		if (err)
 			break;
 		nomem = 0;
+		i++;
 	}
 	__free_page(page);
-out:
+out_pp:
 	atomic_set(&zram->pp_in_progress, 0);
+out_unlock:
+	up_read(&zram->init_lock);
 	return err ? err : done;
 }
 #endif
