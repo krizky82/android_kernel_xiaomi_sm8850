@@ -852,8 +852,14 @@ QDF_STATUS wma_process_injection_queue(tp_wma_handle wma_handle)
 
 		node = qdf_container_of(list_node, struct wma_injection_queue_node, node);
 
-		/* Check traffic coordination before processing */
-		if (!wma_check_traffic_coordination(wma_handle, node->vdev_id)) {
+		/*
+		 * Standalone monitor mode has no WMA vdev object; the hidden
+		 * helper vdev is created inside wma_send_injection_frame_to_fw().
+		 * Traffic coordination would defer every frame before that can
+		 * happen, so only apply it when a real vdev exists.
+		 */
+		if (wma_handle->interfaces[node->vdev_id].vdev &&
+		    !wma_check_traffic_coordination(wma_handle, node->vdev_id)) {
 			qdf_spin_unlock_bh(&ctx->queue_lock);
 			deferred_count++;
 			wma_debug("Deferring injection due to traffic coordination (vdev_id=%u)",
@@ -916,10 +922,11 @@ static void wma_process_injection_queue_work(void *arg)
 		return;
 	}
 
-	/* Use the handle captured at init; CDS lookup is unreliable in monitor. */
-	wma_handle = ctx->wma_handle;
+	/* Prefer the live WMA handle: the cached one may belong to a module
+	 * instance that was torn down by an idle restart. */
+	wma_handle = cds_get_context(QDF_MODULE_ID_WMA);
 	if (!wma_handle)
-		wma_handle = cds_get_context(QDF_MODULE_ID_WMA);
+		wma_handle = ctx->wma_handle;
 	if (!wma_handle) {
 		wma_err("Failed to get WMA handle");
 		return;

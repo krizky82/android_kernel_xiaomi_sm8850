@@ -638,9 +638,8 @@ void hdd_process_injection_queue_work(void *arg)
 		 * deinitializes the injection queue. Re-fetch the handle and
 		 * re-arm the queue here so monitor TX is not silently dropped.
 		 */
-		if (!injection_ctx->wma_handle)
-			injection_ctx->wma_handle =
-				cds_get_context(QDF_MODULE_ID_WMA);
+		/* Always refresh: a cached handle can outlive a module restart. */
+		injection_ctx->wma_handle = cds_get_context(QDF_MODULE_ID_WMA);
 		if (injection_ctx->wma_handle &&
 		    QDF_IS_STATUS_ERROR(wma_init_injection_queue(
 				injection_ctx->wma_handle)))

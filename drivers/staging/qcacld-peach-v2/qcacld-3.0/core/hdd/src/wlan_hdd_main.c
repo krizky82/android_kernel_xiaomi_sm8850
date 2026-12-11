@@ -11380,8 +11380,11 @@ bool hdd_is_any_interface_open(struct hdd_context *hdd_ctx)
 	struct hdd_adapter *adapter, *next_adapter = NULL;
 	wlan_net_dev_ref_dbgid dbgid = NET_DEV_HOLD_IS_ANY_INTERFACE_OPEN;
 
-	if (hdd_get_conparam() == QDF_GLOBAL_FTM_MODE) {
-		hdd_info("FTM mode, don't close the module");
+	if (hdd_get_conparam() == QDF_GLOBAL_FTM_MODE ||
+	    hdd_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
+		hdd_info("%s mode, don't close the module",
+			 hdd_get_conparam() == QDF_GLOBAL_FTM_MODE ?
+			 "FTM" : "Monitor");
 		return true;
 	}
 
