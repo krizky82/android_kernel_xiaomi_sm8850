@@ -1260,8 +1260,8 @@ static inline bool adios_fg_active(struct adios_data *ad) {
  * Limit request allocation: when foreground (level 0-1) sync reads are active,
  * cap asynchronous/write requests to async_depth and low levels to their
  * level_depth_pct share. Sync reads and idle background writes return
- * immediately without paying for cgroup/QoS lookup (adios_prepare_request()
- * records fg_last_jiffies when it classifies the request).
+ * immediately without paying for cgroup/QoS lookup (adios_settle_level()
+ * records fg_last_jiffies when the request is inserted).
  * On Linux 6.12+, data->shallow_depth is queue-wide (scaled in lib/sbitmap.c).
  */
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
@@ -1544,6 +1544,16 @@ static void adios_settle_level(struct adios_data *ad,
 	else if (class == IOPRIO_CLASS_IDLE)
 		rd->level = ADIOS_LEVELS - 1;
 	atomic64_inc(&ad->level_rqs[rd->level]);
+
+	/*
+	 * fg7: mark foreground active from the FINAL level, i.e. with the I/O
+	 * priority class applied. Doing this in adios_prepare_request(), before
+	 * the class is known, let an RT read from a level-2 cgroup go unnoticed
+	 * and an IDLE read from a level-0 cgroup throttle background writes.
+	 */
+	if (rd->level <= 1 && op_is_sync(rq->cmd_flags) &&
+	    !op_is_write(rq->cmd_flags))
+		WRITE_ONCE(ad->fg_last_jiffies, jiffies);
 }
 
 // Insert a request into the scheduler (after Read & Write models stabilized)
@@ -1680,9 +1690,6 @@ static void adios_prepare_request(struct request *rq) {
 	 */
 	rd->level = adios_current_level(ad,
 			IOPRIO_PRIO_VALUE(IOPRIO_CLASS_NONE, 0), rq->cmd_flags, true);
-	if (rd->level <= 1 && op_is_sync(rq->cmd_flags) &&
-	    !op_is_write(rq->cmd_flags))
-		WRITE_ONCE(ad->fg_last_jiffies, jiffies);
 	rq->elv.priv[0] = rd;
 }
 
