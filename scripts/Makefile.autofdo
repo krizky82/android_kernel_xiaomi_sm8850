@@ -18,9 +18,16 @@ ifdef CLANG_AUTOFDO_PROFILE
   # can also slow the resulting kernel, so turn it off.
   CFLAGS_AUTOFDO_CLANG += -mllvm -sample-profile-use-profi=false
   CFLAGS_AUTOFDO_CLANG += -fsplit-machine-functions
-  RUSTFLAGS_AUTOFDO_CLANG += -Zprofile-sample-use=$(CLANG_AUTOFDO_PROFILE) -Zfunction-sections=y
+  # rustc 1.100+ stabilised this as -C profile-sample-use (it was -Z before).
+  rust-psu-flag := $(if $(findstring profile-sample-use,$(shell $(RUSTC) -Chelp 2>/dev/null)),-Cprofile-sample-use,-Zprofile-sample-use)
+  RUSTFLAGS_AUTOFDO_CLANG += $(rust-psu-flag)=$(CLANG_AUTOFDO_PROFILE) -Zfunction-sections=y
   RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-sample-profile-use-profi=false
-  RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions
+  # LLVM 24 dropped the -split-machine-functions cl::opt (splitting is a
+  # TargetOptions mode driven by clang now), so rustc must not pass it.
+  rust-llvm-major := $(shell $(RUSTC) -vV 2>/dev/null | sed -n 's/^LLVM version: \([0-9]*\)\..*/\1/p')
+  ifeq ($(shell [ "0$(rust-llvm-major)" -lt 24 ] && echo y),y)
+    RUSTFLAGS_AUTOFDO_CLANG += -Cllvm-args=-split-machine-functions
+  endif
 endif
 
 ifdef CONFIG_LTO_CLANG_THIN
