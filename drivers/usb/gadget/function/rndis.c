@@ -755,14 +755,12 @@ int rndis_signal_connect(struct rndis_params *params)
 	params->media_state = RNDIS_MEDIA_STATE_CONNECTED;
 	return rndis_indicate_status_msg(params, RNDIS_STATUS_MEDIA_CONNECT);
 }
-EXPORT_SYMBOL_GPL(rndis_signal_connect);
 
 int rndis_signal_disconnect(struct rndis_params *params)
 {
 	params->media_state = RNDIS_MEDIA_STATE_DISCONNECTED;
 	return rndis_indicate_status_msg(params, RNDIS_STATUS_MEDIA_DISCONNECT);
 }
-EXPORT_SYMBOL_GPL(rndis_signal_disconnect);
 
 void rndis_uninit(struct rndis_params *params)
 {
@@ -777,13 +775,11 @@ void rndis_uninit(struct rndis_params *params)
 	while ((buf = rndis_get_next_response(params, &length)))
 		rndis_free_response(params, buf);
 }
-EXPORT_SYMBOL_GPL(rndis_uninit);
 
 void rndis_set_host_mac(struct rndis_params *params, const u8 *addr)
 {
 	params->host_mac = addr;
 }
-EXPORT_SYMBOL_GPL(rndis_set_host_mac);
 
 /*
  * Message Parser
@@ -865,7 +861,6 @@ int rndis_msg_parser(struct rndis_params *params, u8 *buf)
 
 	return -ENOTSUPP;
 }
-EXPORT_SYMBOL_GPL(rndis_msg_parser);
 
 static inline int rndis_get_nr(void)
 {
@@ -928,7 +923,6 @@ struct rndis_params *rndis_register(void (*resp_avail)(void *v), void *v)
 
 	return params;
 }
-EXPORT_SYMBOL_GPL(rndis_register);
 
 void rndis_deregister(struct rndis_params *params)
 {
@@ -953,7 +947,6 @@ void rndis_deregister(struct rndis_params *params)
 	kfree(params);
 	rndis_put_nr(i);
 }
-EXPORT_SYMBOL_GPL(rndis_deregister);
 int rndis_set_param_dev(struct rndis_params *params, struct net_device *dev,
 			u16 *cdc_filter)
 {
@@ -968,7 +961,6 @@ int rndis_set_param_dev(struct rndis_params *params, struct net_device *dev,
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(rndis_set_param_dev);
 
 int rndis_set_param_vendor(struct rndis_params *params, u32 vendorID,
 			   const char *vendorDescr)
@@ -983,7 +975,6 @@ int rndis_set_param_vendor(struct rndis_params *params, u32 vendorID,
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(rndis_set_param_vendor);
 
 int rndis_set_param_medium(struct rndis_params *params, u32 medium, u32 speed)
 {
@@ -996,7 +987,6 @@ int rndis_set_param_medium(struct rndis_params *params, u32 medium, u32 speed)
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(rndis_set_param_medium);
 
 void rndis_add_hdr(struct sk_buff *skb)
 {
@@ -1011,7 +1001,6 @@ void rndis_add_hdr(struct sk_buff *skb)
 	header->DataOffset = cpu_to_le32(36);
 	header->DataLength = cpu_to_le32(skb->len - sizeof(*header));
 }
-EXPORT_SYMBOL_GPL(rndis_add_hdr);
 
 void rndis_free_response(struct rndis_params *params, u8 *buf)
 {
@@ -1026,7 +1015,6 @@ void rndis_free_response(struct rndis_params *params, u8 *buf)
 	}
 	spin_unlock(&params->resp_lock);
 }
-EXPORT_SYMBOL_GPL(rndis_free_response);
 
 u8 *rndis_get_next_response(struct rndis_params *params, u32 *length)
 {
@@ -1047,7 +1035,6 @@ u8 *rndis_get_next_response(struct rndis_params *params, u32 *length)
 	spin_unlock(&params->resp_lock);
 	return NULL;
 }
-EXPORT_SYMBOL_GPL(rndis_get_next_response);
 
 static rndis_resp_t *rndis_add_response(struct rndis_params *params, u32 length)
 {
@@ -1092,7 +1079,6 @@ int rndis_rm_hdr(struct gether *port,
 	skb_queue_tail(list, skb);
 	return 0;
 }
-EXPORT_SYMBOL_GPL(rndis_rm_hdr);
 
 #ifdef CONFIG_USB_GADGET_DEBUG_FILES
 
