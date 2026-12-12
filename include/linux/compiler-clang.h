@@ -134,6 +134,11 @@
 #define __diag(s)		_Pragma(__diag_str(clang diagnostic s))
 
 #define __diag_clang_13(s)	__diag(s)
+#if CONFIG_CLANG_VERSION >= 230000
+#define __diag_clang_23(s)	__diag(s)
+#else
+#define __diag_clang_23(s)
+#endif
 
 #define __diag_ignore_all(option, comment) \
 	__diag_clang(13, ignore, option)
