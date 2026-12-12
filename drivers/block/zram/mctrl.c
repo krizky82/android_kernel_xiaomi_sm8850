@@ -596,6 +596,10 @@ static ssize_t mctrl_group_param_write(struct kernfs_open_file *of, char *buf,
 	    min_score > max_score)
 		return -EINVAL;
 
+	/* percentages, same limits as the per-memcg setters */
+	if (comp_ratio > 100 || wb_ratio > 100 || refault_ratio > 100)
+		return -EINVAL;
+
 	mctrl_params[level].min_score = min_score;
 	mctrl_params[level].max_score = max_score;
 	mctrl_params[level].comp_ratio = comp_ratio;
