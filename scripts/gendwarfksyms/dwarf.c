@@ -1037,10 +1037,71 @@ static void save_symbol_ptr(struct state *state)
 		symbol_set_ptr(state->sym, &ptr_type);
 }
 
+/*
+ * Compilers emit DIEs in different orders, and the type expansion cache is
+ * shared between symbols, so processing in DIE order makes the versions
+ * depend on the compiler. Collect the exported symbols first and process
+ * them in source order instead.
+ */
+struct pending_symbol {
+	Dwarf_Die die;
+	Dwarf_Word line;
+	size_t index;
+};
+
+static struct pending_symbol *pending_symbols;
+static size_t pending_count, pending_alloc;
+
+static Dwarf_Word get_decl_line(Dwarf_Die *die)
+{
+	Dwarf_Die origin;
+	Dwarf_Word line;
+
+	if (get_udata_attr(die, DW_AT_decl_line, &line))
+		return line;
+	if (get_ref_die_attr(die, DW_AT_abstract_origin, &origin) &&
+	    get_udata_attr(&origin, DW_AT_decl_line, &line))
+		return line;
+	return (Dwarf_Word)-1;
+}
+
+static int compare_pending_symbols(const void *a, const void *b)
+{
+	const struct pending_symbol *x = a;
+	const struct pending_symbol *y = b;
+
+	if (x->line != y->line)
+		return x->line < y->line ? -1 : 1;
+	if (x->index != y->index)
+		return x->index < y->index ? -1 : 1;
+	return 0;
+}
+
+static void process_exported_die(Dwarf_Die *die)
+{
+	int tag = dwarf_tag(die);
+	struct state state;
+
+	if (!match_export_symbol(&state, die))
+		return;
+
+	state_init(&state);
+
+	if (is_symbol_ptr(get_symbol_name(&state.die)))
+		save_symbol_ptr(&state);
+	else if (tag == DW_TAG_subprogram)
+		process_subprogram(&state, &state.die);
+	else
+		process_variable(&state, &state.die);
+
+	cache_free(&state.expansion_cache);
+}
+
 static int process_exported_symbols(struct state *unused, struct die *cache,
 				    Dwarf_Die *die)
 {
 	int tag = dwarf_tag(die);
+	struct state state;
 
 	switch (tag) {
 	/* Possible containers of exported symbols */
@@ -1053,21 +1114,20 @@ static int process_exported_symbols(struct state *unused, struct die *cache,
 	/* Possible exported symbols */
 	case DW_TAG_subprogram:
 	case DW_TAG_variable: {
-		struct state state;
-
 		if (!match_export_symbol(&state, die))
 			return 0;
 
-		state_init(&state);
-
-		if (is_symbol_ptr(get_symbol_name(&state.die)))
-			save_symbol_ptr(&state);
-		else if (tag == DW_TAG_subprogram)
-			process_subprogram(&state, &state.die);
-		else
-			process_variable(&state, &state.die);
-
-		cache_free(&state.expansion_cache);
+		if (pending_count == pending_alloc) {
+			pending_alloc = pending_alloc ? pending_alloc * 2 : 64;
+			pending_symbols = realloc(pending_symbols,
+				pending_alloc * sizeof(*pending_symbols));
+			if (!pending_symbols)
+				error("realloc failed");
+		}
+		pending_symbols[pending_count].die = *die;
+		pending_symbols[pending_count].line = get_decl_line(die);
+		pending_symbols[pending_count].index = pending_count;
+		pending_count++;
 		return 0;
 	}
 	default:
@@ -1174,8 +1234,15 @@ void process_cu(Dwarf_Die *cudie)
 	check(process_die_container(NULL, NULL, cudie, resolve_fqns,
 				    match_all));
 
+	pending_count = 0;
 	check(process_die_container(NULL, NULL, cudie, process_exported_symbols,
 				    match_all));
+
+	qsort(pending_symbols, pending_count, sizeof(*pending_symbols),
+	      compare_pending_symbols);
+	for (size_t i = 0; i < pending_count; i++)
+		process_exported_die(&pending_symbols[i].die);
+	pending_count = 0;
 
 	symbol_for_each(process_symbol_ptr, dwarf_cu_getdwarf(cudie->cu));
 

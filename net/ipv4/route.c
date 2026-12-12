@@ -2448,6 +2448,8 @@ local_input:
 
 		if (unlikely(!rt_cache_route(nhc, rth)))
 			rt_add_uncached_list(rth);
+	} else {
+		rt_add_uncached_list(rth);
 	}
 	skb_dst_set(skb, &rth->dst);
 	err = 0;
@@ -2455,6 +2457,8 @@ local_input:
 
 no_route:
 	RT_CACHE_STAT_INC(in_no_route);
+	if (skb->protocol != htons(ETH_P_IP))
+		goto e_inval;
 	res->type = RTN_UNREACHABLE;
 	res->fi = NULL;
 	res->table = NULL;
