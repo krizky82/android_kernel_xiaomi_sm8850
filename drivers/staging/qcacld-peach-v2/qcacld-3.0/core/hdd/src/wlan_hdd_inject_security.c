@@ -309,8 +309,12 @@ QDF_STATUS hdd_apply_injection_rate_limit(struct hdd_adapter *adapter)
 
 	security_ctx = &adapter->injection_ctx->security_ctx;
 	current_time = hdd_get_current_time_ms();
-	max_rate = security_ctx->config.max_frame_rate;
-	window_ms = security_ctx->config.rate_window_ms;
+	max_rate = g_injection_max_frame_rate ?
+		   g_injection_max_frame_rate :
+		   security_ctx->config.max_frame_rate;
+	window_ms = g_injection_rate_window_ms ?
+		    g_injection_rate_window_ms :
+		    security_ctx->config.rate_window_ms;
 
 	hdd_security_debug("Applying rate limit: current_time=%llu, max_rate=%u, window=%u",
 			   current_time, max_rate, window_ms);

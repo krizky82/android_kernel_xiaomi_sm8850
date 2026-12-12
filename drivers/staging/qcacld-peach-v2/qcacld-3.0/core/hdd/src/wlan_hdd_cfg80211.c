@@ -34889,6 +34889,21 @@ static int __wlan_hdd_cfg80211_get_channel(struct wiphy *wiphy,
 		ret = wlan_hdd_cfg80211_get_channel_sta(wiphy, chandef, hdd_ctx,
 							adapter, link_id);
 		break;
+	case QDF_MONITOR_MODE: {
+		struct hdd_monitor_ctx *mon_ctx =
+			WLAN_HDD_GET_MONITOR_CTX_PTR(adapter->deflink);
+		struct ieee80211_channel *chan;
+
+		if (!mon_ctx || !mon_ctx->freq)
+			return -ENODATA;
+		chan = ieee80211_get_channel(wiphy, mon_ctx->freq);
+		if (!chan)
+			return -ENODATA;
+		cfg80211_chandef_create(chandef, chan, NL80211_CHAN_NO_HT);
+		chandef->width =
+			wlan_cfg80211_get_nl80211_chwidth(mon_ctx->bandwidth);
+		break;
+	}
 	default:
 		return -EINVAL;
 	}

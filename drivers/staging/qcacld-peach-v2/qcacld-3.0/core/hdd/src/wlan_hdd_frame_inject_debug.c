@@ -42,17 +42,29 @@
 #define HDD_INJECT_DEBUG_LEVEL_VERBOSE 5
 
 /* Global debug level */
-static uint8_t g_injection_debug_level = HDD_INJECT_DEBUG_LEVEL_INFO;
+uint8_t g_injection_debug_level = HDD_INJECT_DEBUG_LEVEL_INFO;
+module_param(g_injection_debug_level, byte, 0644);
+MODULE_PARM_DESC(g_injection_debug_level,
+		 "Injection log level 0-5 (default: 3)");
 
 /* Global configuration parameters */
 bool g_injection_global_enable = true;
 module_param(g_injection_global_enable, bool, 0644);
 MODULE_PARM_DESC(g_injection_global_enable,
 		 "Enable frame injection globally (default: 1)");
-static uint32_t g_injection_max_frame_rate = HDD_FRAME_INJECT_DEFAULT_RATE_LIMIT;
+uint32_t g_injection_max_frame_rate = HDD_FRAME_INJECT_DEFAULT_RATE_LIMIT;
+module_param(g_injection_max_frame_rate, uint, 0644);
+MODULE_PARM_DESC(g_injection_max_frame_rate,
+		 "Maximum injection frames per second (runtime tunable)");
 static uint32_t g_injection_max_frame_size = HDD_FRAME_INJECT_MAX_SIZE;
-static uint32_t g_injection_max_queue_size = HDD_FRAME_INJECT_MAX_QUEUE_SIZE;
-static uint32_t g_injection_rate_window_ms = HDD_FRAME_INJECT_RATE_WINDOW_MS;
+uint32_t g_injection_max_queue_size = HDD_FRAME_INJECT_MAX_QUEUE_SIZE;
+module_param(g_injection_max_queue_size, uint, 0644);
+MODULE_PARM_DESC(g_injection_max_queue_size,
+		 "Injection queue depth (runtime tunable)");
+uint32_t g_injection_rate_window_ms = HDD_FRAME_INJECT_RATE_WINDOW_MS;
+module_param(g_injection_rate_window_ms, uint, 0644);
+MODULE_PARM_DESC(g_injection_rate_window_ms,
+		 "Rate-limit window in milliseconds (runtime tunable)");
 static bool g_injection_require_monitor_mode = false;
 
 /* Debugfs root directory */

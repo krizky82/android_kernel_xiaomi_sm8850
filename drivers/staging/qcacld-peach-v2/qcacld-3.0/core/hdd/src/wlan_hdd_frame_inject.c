@@ -449,8 +449,10 @@ QDF_STATUS hdd_process_frame_injection(struct hdd_adapter *adapter,
 	qdf_spin_lock_bh(&injection_ctx->queue_lock);
 	
 	/* Check queue size limit */
-	if (qdf_list_size(&injection_ctx->injection_queue) >= 
-	    injection_ctx->security_ctx.config.max_queue_size) {
+	if (qdf_list_size(&injection_ctx->injection_queue) >=
+	    (g_injection_max_queue_size ?
+	     g_injection_max_queue_size :
+	     injection_ctx->security_ctx.config.max_queue_size)) {
 		qdf_spin_unlock_bh(&injection_ctx->queue_lock);
 		hdd_update_injection_stats(adapter, HDD_INJECTION_STAT_QUEUE_OVERFLOWS, 1);
 		hdd_inject_warn("Injection queue is full");

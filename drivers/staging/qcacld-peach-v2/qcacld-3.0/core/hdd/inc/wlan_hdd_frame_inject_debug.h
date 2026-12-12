@@ -32,6 +32,10 @@
 struct hdd_adapter;
 struct injection_config;
 
+extern uint32_t g_injection_max_frame_rate;
+extern uint32_t g_injection_rate_window_ms;
+extern uint32_t g_injection_max_queue_size;
+
 #ifdef FEATURE_FRAME_INJECTION_SUPPORT
 
 /**

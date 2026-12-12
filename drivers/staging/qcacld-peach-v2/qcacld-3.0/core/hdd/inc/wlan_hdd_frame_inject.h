@@ -72,6 +72,7 @@ struct wireless_dev;
 
 /* IOCTL commands for frame injection */
 #define SIOCDEVPRIVATE_FRAME_INJECT      (SIOCDEVPRIVATE + 10)
+#define SIOCDEVPRIVATE_FRAME_INJECT_STATS (SIOCDEVPRIVATE + 11)
 
 /* Netlink family name for frame injection */
 #define HDD_FRAME_INJECT_NL_FAMILY       "hdd_frame_inject"

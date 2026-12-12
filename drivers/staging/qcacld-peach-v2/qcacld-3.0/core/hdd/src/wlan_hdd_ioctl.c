@@ -7840,6 +7840,28 @@ static int __hdd_ioctl(struct net_device *dev, void __user *data, int cmd)
 			ret = hdd_frame_inject_ioctl(dev, &ifr_local, cmd);
 		}
 		break;
+	case SIOCDEVPRIVATE_FRAME_INJECT_STATS:
+		{
+			struct injection_stats stats;
+			QDF_STATUS status;
+
+			if (!data) {
+				ret = -EINVAL;
+				break;
+			}
+			if (!adapter->injection_ctx) {
+				ret = -EOPNOTSUPP;
+				break;
+			}
+			status = hdd_get_injection_stats(adapter, &stats);
+			if (QDF_IS_STATUS_ERROR(status)) {
+				ret = qdf_status_to_os_return(status);
+				break;
+			}
+			if (copy_to_user(data, &stats, sizeof(stats)))
+				ret = -EFAULT;
+		}
+		break;
 #endif
 	default:
 		hdd_warn("unknown ioctl %d", cmd);
