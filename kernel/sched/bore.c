@@ -309,7 +309,16 @@ static u32 inherit_from_thread_group(struct task_struct *p, u64 now) {
 
 void task_fork_bore(struct task_struct *p,
 	               struct task_struct *parent, u64 clone_flags, u64 now) {
-	if (!static_branch_likely(&sched_bore_key) || !task_is_bore_eligible(p)) return;
+	/*
+	 * dup_task_struct() copied the parent's context. With BORE off at
+	 * fork nothing below resets it, and the child could later use the
+	 * stale penalty/credit once BORE is switched back on.
+	 */
+	if (!static_branch_likely(&sched_bore_key)) {
+		memset(task_bore(p), 0, sizeof(struct bore_ctx));
+		return;
+	}
+	if (!task_is_bore_eligible(p)) return;
 
 	rcu_read_lock();
 	struct bore_ctx *ctx = task_bore(p);

@@ -242,8 +242,15 @@ static inline void update_load_set(struct load_weight *lw, unsigned long w)
  */
 #ifdef CONFIG_SCHED_BORE
 static void update_sysctl(void) {
-	sysctl_sched_base_slice = nsecs_per_tick *
+	/*
+	 * 64-bit math and a cap: min_base_slice_ns takes any u32 from debugfs
+	 * and the rounded-up product used to wrap the 32-bit base slice into
+	 * a tiny value (resched thrashing).
+	 */
+	u64 slice = (u64)nsecs_per_tick *
 		max(1UL, DIV_ROUND_UP(sysctl_sched_min_base_slice, nsecs_per_tick));
+
+	sysctl_sched_base_slice = min_t(u64, slice, NSEC_PER_SEC);
 }
 void sched_update_min_base_slice(void) { update_sysctl(); }
 #else /* !CONFIG_SCHED_BORE */
