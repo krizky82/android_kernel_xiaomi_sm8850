@@ -248,7 +248,7 @@ static void update_sysctl(void) {
 	 * a tiny value (resched thrashing).
 	 */
 	u64 slice = (u64)nsecs_per_tick *
-		max(1UL, DIV_ROUND_UP(sysctl_sched_min_base_slice, nsecs_per_tick));
+		max(1ULL, DIV_ROUND_UP_ULL(sysctl_sched_min_base_slice, nsecs_per_tick));
 
 	sysctl_sched_base_slice = min_t(u64, slice, NSEC_PER_SEC);
 }
