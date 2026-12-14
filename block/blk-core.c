@@ -1280,7 +1280,14 @@ void blk_finish_plug(struct blk_plug *plug)
 {
 	if (plug == current->plug) {
 		__blk_flush_plug(plug, false);
-		current->plug = NULL;
+		/*
+		 * __blk_flush_plug() cleared PF_BLOCK_TS: do not let the
+		 * compiler move the ->plug store above that update, or a
+		 * preemption in between runs finish_task_switch() with the
+		 * flag set and no plug.
+		 */
+		barrier();
+		WRITE_ONCE(current->plug, NULL);
 	}
 }
 EXPORT_SYMBOL(blk_finish_plug);
