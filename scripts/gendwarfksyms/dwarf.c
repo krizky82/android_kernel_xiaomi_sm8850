@@ -1238,8 +1238,10 @@ void process_cu(Dwarf_Die *cudie)
 	check(process_die_container(NULL, NULL, cudie, process_exported_symbols,
 				    match_all));
 
-	qsort(pending_symbols, pending_count, sizeof(*pending_symbols),
-	      compare_pending_symbols);
+	/* pending_symbols is NULL for CUs without exports */
+	if (pending_count > 1)
+		qsort(pending_symbols, pending_count, sizeof(*pending_symbols),
+		      compare_pending_symbols);
 	for (size_t i = 0; i < pending_count; i++)
 		process_exported_die(&pending_symbols[i].die);
 	pending_count = 0;
