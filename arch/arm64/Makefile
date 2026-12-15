@@ -118,6 +118,11 @@ KBUILD_CFLAGS	+= -Wa,-march=$(asm-arch) \
 		   -DARM64_ASM_ARCH='"$(asm-arch)"'
 endif
 
+# Tune instruction scheduling for the Qualcomm Oryon cores of this SoC. This
+# only selects the cost model: no new instructions are generated, so the
+# image stays valid on any ARMv8 CPU and the KMI is unaffected.
+KBUILD_CFLAGS	+= $(call cc-option,-mtune=oryon-1)
+
 ifeq ($(CONFIG_SHADOW_CALL_STACK), y)
 KBUILD_CFLAGS	+= -ffixed-x18
 KBUILD_RUSTFLAGS += -Zfixed-x18
