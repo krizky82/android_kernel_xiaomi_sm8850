@@ -1469,9 +1469,17 @@ void drm_crtc_set_max_vblank_count(struct drm_crtc *crtc,
 	 * on with drm_crtc_vblank_on().
 	 */
 	if (!READ_ONCE(vblank->inmodeset)) {
+		int crtc_clock = vblank->hwmode.crtc_clock;
+
 		drm_info_once(dev, "CRTC %u: vblank left on by the last disable, turning it off\n",
 			      drm_crtc_index(crtc));
 		drm_crtc_vblank_off(crtc);
+		/*
+		 * drm_crtc_vblank_off() clears the timestamping constants, but
+		 * the modeset helpers already computed them for the mode that
+		 * is being enabled.
+		 */
+		vblank->hwmode.crtc_clock = crtc_clock;
 	}
 	drm_WARN_ON(dev, !READ_ONCE(vblank->inmodeset));
 
