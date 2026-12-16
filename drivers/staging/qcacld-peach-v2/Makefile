@@ -24,6 +24,8 @@ HERE       := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 KERNEL_SRC ?= $(abspath $(HERE)/../../..)
 BUILD_DIR  ?= $(KERNEL_SRC)/out/qcacld-peach-v2
 SYMVERS    ?= $(HERE)/symvers/vendor_all.symvers
+PASSTHRU   ?= y
+IPA_OPT_DP ?= y
 JOBS       ?= $(shell nproc)
 KBUILD_CMD ?= $(if $(wildcard $(KERNEL_SRC)/build.sh),./build.sh,make -j$(JOBS) LLVM=1 ARCH=arm64 O=out)
 
@@ -38,7 +40,7 @@ KBUILD_OPTIONS := \
 	CONFIG_QCA_WIFI_ISOC=0 CONFIG_QCA_WIFI_2_0=1 CONFIG_QCA_CLD_WLAN=m \
 	CONFIG_IPA_OUT_OF_TREE=y CONFIG_NL80211_TESTMODE=y QCA_WIFI_FTM_NL80211=y \
 	CHIP_NAME=peach_v2 WLAN_CTRL_NAME=wlan \
-	"WLAN_CFG_OVERRIDE=CONFIG_DRIVER_PASSTHRU_MODE=y" \
+	"WLAN_CFG_OVERRIDE=CONFIG_DRIVER_PASSTHRU_MODE=$(PASSTHRU) CONFIG_IPA_OPT_WIFI_DP=$(IPA_OPT_DP) CONFIG_IPA_OPT_WIFI_DP_CTRL=$(IPA_OPT_DP) CONFIG_IPA_OPT_WIFI_DP_LOGGING=$(IPA_OPT_DP)" \
 	KBUILD_MODPOST_WARN=1 KBUILD_EXTRA_SYMBOLS=$(SYMVERS)
 
 # keep build products out of the sync (and out of what --delete removes)
