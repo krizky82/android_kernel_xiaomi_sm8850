@@ -38,7 +38,7 @@ KBUILD_OPTIONS := \
 	CONFIG_QCA_WIFI_ISOC=0 CONFIG_QCA_WIFI_2_0=1 CONFIG_QCA_CLD_WLAN=m \
 	CONFIG_IPA_OUT_OF_TREE=y CONFIG_NL80211_TESTMODE=y QCA_WIFI_FTM_NL80211=y \
 	CHIP_NAME=peach_v2 WLAN_CTRL_NAME=wlan \
-	"WLAN_CFG_OVERRIDE=CONFIG_DRIVER_PASSTHRU_MODE=n" \
+	"WLAN_CFG_OVERRIDE=CONFIG_DRIVER_PASSTHRU_MODE=y" \
 	KBUILD_MODPOST_WARN=1 KBUILD_EXTRA_SYMBOLS=$(SYMVERS)
 
 # keep build products out of the sync (and out of what --delete removes)
@@ -47,18 +47,29 @@ RSYNC_EXCL := --exclude='*.o' --exclude='*.ko' --exclude='.*.cmd' \
 	--exclude='Module.symvers' --exclude='modules.order' --exclude='*.d' \
 	--exclude='.tmp_*'
 
-.PHONY: all sync modules strip clean
+# Wonder (virtual mac80211 soft-MAC) module and the exports of the stock
+# mac80211/cfg80211 it links against.
+WONDER_ROOT := $(BUILD_DIR)/wonder
+WONDER_SYMVERS := $(HERE)/symvers/mac80211.symvers $(HERE)/symvers/cfg80211.symvers
+
+.PHONY: all sync modules strip clean wonder
 all: modules
 
 sync:
 	@mkdir -p $(BUILD_DIR)
 	rsync -a $(RSYNC_EXCL) $(HERE)/qcacld-3.0 $(HERE)/qca-wifi-host-cmn \
 		$(HERE)/fw-api $(HERE)/platform $(HERE)/dataipa \
-		$(HERE)/arunika-inc $(BUILD_DIR)/
+		$(HERE)/arunika-inc $(HERE)/wonder $(BUILD_DIR)/
 
 modules: sync
 	cd $(KERNEL_SRC) && $(KBUILD_CMD) M=$(MODROOT) modules -k $(KBUILD_OPTIONS)
 	@echo "built: $(KO)"
+
+wonder: sync
+	cd $(KERNEL_SRC) && $(KBUILD_CMD) M=$(WONDER_ROOT) modules -k \
+		CONFIG_ANDROID_WONDER=m KBUILD_MODPOST_WARN=1 \
+		"KBUILD_EXTRA_SYMBOLS=$(WONDER_SYMVERS)"
+	@echo "built: $(WONDER_ROOT)/wonder.ko"
 
 strip: modules
 	llvm-strip --strip-debug -o $(BUILD_DIR)/$(MODNAME).stripped.ko $(KO)

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Wonder WiFi virtual soft-MAC driver (Arunika qcacld port).
+# Built as an external module by ../Makefile ("make wonder").
+
+# The stock vendor mac80211.ko is built with CONFIG_NL80211_TESTMODE=y, which adds
+# testmode_cmd/testmode_dump to struct ieee80211_ops.  Without the same define
+# every later op is shifted by 16 bytes and mac80211 rejects the ops table.
+ccflags-y := -DDYNAMIC_DEBUG_MODULE -I$(src)/include -DCONFIG_NL80211_TESTMODE=1
+
+obj-m += wonder.o
+wonder-y := main.o mac80211.o wondertap.o nl80211_ven_cmd.o \
+	mac80211_txs.o ssr.o band_config.o
+wonder-$(CONFIG_DEBUG_FS) += debugfs.o

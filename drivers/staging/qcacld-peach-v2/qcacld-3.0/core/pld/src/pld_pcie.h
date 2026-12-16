@@ -1194,7 +1194,8 @@ pld_pcie_get_iova_info(struct device *dev, uint64_t *addr, uint64_t *size)
 static inline
 int pld_pcie_set_vendor_wonder_priv_data(const void *priv_data)
 {
-	return cnss_set_vendor_wonder_priv_data(priv_data);
+	/* Arunika: stock cnss2.ko does not export this; see wlan_hdd_wondertap.c */
+	return -EOPNOTSUPP;
 }
 #endif
 #endif

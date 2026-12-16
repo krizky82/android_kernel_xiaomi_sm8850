@@ -2198,13 +2198,41 @@ static const qdf_wondertap_ops_t wlan_drv_wondertap_ops = {
  * version supported and the operations table.
  */
 static const qdf_wondertap_priv_t wlan_drv_wondertap_priv = {
-	.ver = WONDER_VERSION_1_6_5,
+	.ver = WONDER_VERSION_3_6_6,
 	.wonder_ops = &wlan_drv_wondertap_ops,
 };
 
+/*
+ * Arunika: the stock cnss2.ko has no cnss_set_vendor_wonder_priv_data(), so
+ * the ops table is handed to wonder.ko directly through exported symbols.
+ * Whichever of qca_cld3 / wonder.ko loads second performs the attach.
+ */
+static bool g_wt_published;
+
+const struct wondertap_priv *wlan_hdd_wondertap_get_priv(void)
+{
+	return g_wt_published ?
+		(const struct wondertap_priv *)&wlan_drv_wondertap_priv : NULL;
+}
+EXPORT_SYMBOL_GPL(wlan_hdd_wondertap_get_priv);
+
 int wlan_hdd_wondertap_register_ops(struct device *dev)
 {
-	return pld_set_vendor_wonder_priv_data(dev, &wlan_drv_wondertap_priv);
+	int (*attach)(const struct wondertap_priv *priv);
+	int ret = 0;
+
+	g_wt_published = true;
+	attach = symbol_get(wonder_attach);
+	if (attach) {
+		ret = attach((const struct wondertap_priv *)
+			     &wlan_drv_wondertap_priv);
+		symbol_put(wonder_attach);
+		if (ret)
+			hdd_err("wonder_attach failed: %d", ret);
+	} else {
+		hdd_debug("wonder.ko not loaded, will attach when it loads");
+	}
+	return ret;
 }
 
 void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
@@ -2214,8 +2242,15 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
 	struct osif_vdev_sync *vdev_sync;
 	QDF_STATUS status;
 
+	void (*detach)(const struct wondertap_priv *priv);
+
 	hdd_enter();
-	pld_set_vendor_wonder_priv_data(dev, NULL);
+	g_wt_published = false;
+	detach = symbol_get(wonder_detach);
+	if (detach) {
+		detach((const struct wondertap_priv *)&wlan_drv_wondertap_priv);
+		symbol_put(wonder_detach);
+	}
 	hdd_debug("g_wt_ctx_valid %d force %d",
 		  g_wt_ctx ? 1 : 0, force_cleanup);
 
