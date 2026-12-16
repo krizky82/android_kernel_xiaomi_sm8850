@@ -308,13 +308,13 @@ static QDF_STATUS hdd_create_injection_request(struct hdd_frame_inject_ioctl *io
 	struct inject_frame_req *injection_req;
 	uint8_t *frame_data;
 
-	hdd_inject_debug("Creating injection request: len=%u, flags=0x%x",
-			 ioctl_data->frame_len, ioctl_data->tx_flags);
-
 	if (!ioctl_data || !req) {
 		hdd_inject_err("Invalid parameters");
 		return QDF_STATUS_E_INVAL;
 	}
+
+	hdd_inject_debug("Creating injection request: len=%u, flags=0x%x",
+			 ioctl_data->frame_len, ioctl_data->tx_flags);
 
 	/* Validate frame length */
 	if (ioctl_data->frame_len == 0 || 
@@ -506,8 +506,7 @@ int hdd_frame_inject_ioctl(struct net_device *dev, struct ifreq *ifr, int cmd)
 	QDF_STATUS status;
 	int ret = 0;
 
-	hdd_inject_info("Frame injection IOCTL called: cmd=0x%x", cmd);
-	printk(KERN_INFO "FRAME_INJECT: ioctl called with cmd=0x%x\n", cmd);
+	hdd_inject_debug("Frame injection IOCTL called: cmd=0x%x", cmd);
 
 	if (!dev || !ifr || !ifr->ifr_data) {
 		hdd_inject_err("Invalid parameters");

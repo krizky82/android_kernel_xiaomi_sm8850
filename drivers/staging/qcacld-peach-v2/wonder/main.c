@@ -34,6 +34,7 @@ MODULE_PARM_DESC(physical_name, "Interface name to use (e.g., wlan0, radiotap0, 
 static DEFINE_MUTEX(wonder_lock);
 static struct platform_device *wonder_pdev;
 static struct wonder_data *wonder_inst;
+static struct wondertap_data *wonder_wt;
 static const struct wondertap_priv *wonder_priv;
 
 /* Interface versions this driver can talk to. */
@@ -108,6 +109,7 @@ int wonder_attach(const struct wondertap_priv *priv)
 		devm_kfree(dev, wondertap);
 		goto out;
 	}
+	wonder_wt = wondertap;
 	wonder_priv = priv;
 	dev_info(dev, "attached to wlan (wlan ver %d, wonder ver %d)\n",
 		 priv->ver, WONDER_VERSION_3_6_6);
@@ -124,6 +126,10 @@ void wonder_detach(const struct wondertap_priv *priv)
 		wonder_debugfs_exit(wonder_inst);
 		wonder_mac80211_exit(wonder_inst);
 		wonder_inst = NULL;
+		if (wonder_wt && wonder_pdev) {
+			devm_kfree(&wonder_pdev->dev, wonder_wt);
+			wonder_wt = NULL;
+		}
 		wonder_priv = NULL;
 	}
 	mutex_unlock(&wonder_lock);
@@ -161,6 +167,10 @@ static void __exit wonder_exit(void)
 		wonder_debugfs_exit(wonder_inst);
 		wonder_mac80211_exit(wonder_inst);
 		wonder_inst = NULL;
+		if (wonder_wt && wonder_pdev) {
+			devm_kfree(&wonder_pdev->dev, wonder_wt);
+			wonder_wt = NULL;
+		}
 		wonder_priv = NULL;
 	}
 	mutex_unlock(&wonder_lock);

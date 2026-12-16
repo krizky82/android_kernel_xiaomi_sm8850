@@ -2207,12 +2207,18 @@ static const qdf_wondertap_priv_t wlan_drv_wondertap_priv = {
  * the ops table is handed to wonder.ko directly through exported symbols.
  * Whichever of qca_cld3 / wonder.ko loads second performs the attach.
  */
+static DEFINE_MUTEX(g_wt_pub_lock);
 static bool g_wt_published;
 
 const struct wondertap_priv *wlan_hdd_wondertap_get_priv(void)
 {
-	return g_wt_published ?
+	const struct wondertap_priv *priv;
+
+	mutex_lock(&g_wt_pub_lock);
+	priv = g_wt_published ?
 		(const struct wondertap_priv *)&wlan_drv_wondertap_priv : NULL;
+	mutex_unlock(&g_wt_pub_lock);
+	return priv;
 }
 EXPORT_SYMBOL_GPL(wlan_hdd_wondertap_get_priv);
 
@@ -2221,6 +2227,7 @@ int wlan_hdd_wondertap_register_ops(struct device *dev)
 	int (*attach)(const struct wondertap_priv *priv);
 	int ret = 0;
 
+	mutex_lock(&g_wt_pub_lock);
 	g_wt_published = true;
 	attach = symbol_get(wonder_attach);
 	if (attach) {
@@ -2232,6 +2239,7 @@ int wlan_hdd_wondertap_register_ops(struct device *dev)
 	} else {
 		hdd_debug("wonder.ko not loaded, will attach when it loads");
 	}
+	mutex_unlock(&g_wt_pub_lock);
 	return ret;
 }
 
@@ -2245,12 +2253,14 @@ void wlan_hdd_wondertap_unregister_ops(struct device *dev, bool force_cleanup)
 	void (*detach)(const struct wondertap_priv *priv);
 
 	hdd_enter();
+	mutex_lock(&g_wt_pub_lock);
 	g_wt_published = false;
 	detach = symbol_get(wonder_detach);
 	if (detach) {
 		detach((const struct wondertap_priv *)&wlan_drv_wondertap_priv);
 		symbol_put(wonder_detach);
 	}
+	mutex_unlock(&g_wt_pub_lock);
 	hdd_debug("g_wt_ctx_valid %d force %d",
 		  g_wt_ctx ? 1 : 0, force_cleanup);
 

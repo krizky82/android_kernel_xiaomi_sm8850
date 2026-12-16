@@ -858,7 +858,8 @@ QDF_STATUS wma_process_injection_queue(tp_wma_handle wma_handle)
 		 * Traffic coordination would defer every frame before that can
 		 * happen, so only apply it when a real vdev exists.
 		 */
-		if (wma_handle->interfaces[node->vdev_id].vdev &&
+		if (node->vdev_id < wma_handle->max_bssid &&
+		    wma_handle->interfaces[node->vdev_id].vdev &&
 		    !wma_check_traffic_coordination(wma_handle, node->vdev_id)) {
 			qdf_spin_unlock_bh(&ctx->queue_lock);
 			deferred_count++;

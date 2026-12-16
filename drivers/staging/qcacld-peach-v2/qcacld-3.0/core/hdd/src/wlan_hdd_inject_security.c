@@ -235,10 +235,20 @@ static QDF_STATUS hdd_create_injection_session(struct injection_security_ctx *se
 	session->pid = current->pid;
 	session->uid = from_kuid(&init_user_ns, current_uid());
 	session->start_time = hdd_get_current_time_ms();
-	session->frame_count = 0;
+	session->frame_count = 1;
 
-	/* Add to active sessions list */
+	/* Add to active sessions list (bounded to prevent unbounded growth) */
 	qdf_spin_lock_bh(&security_ctx->session_lock);
+	if (qdf_list_size(&security_ctx->active_sessions) >= 64) {
+		qdf_list_node_t *old_node = NULL;
+
+		if (QDF_IS_STATUS_SUCCESS(qdf_list_remove_front(
+				&security_ctx->active_sessions, &old_node))) {
+			struct injection_session *old = qdf_container_of(
+				old_node, struct injection_session, node);
+			qdf_mem_free(old);
+		}
+	}
 	status = qdf_list_insert_back(&security_ctx->active_sessions, &session->node);
 	qdf_spin_unlock_bh(&security_ctx->session_lock);
 
@@ -251,40 +261,6 @@ static QDF_STATUS hdd_create_injection_session(struct injection_security_ctx *se
 	hdd_security_debug("Created injection session %u (PID: %d, UID: %u)",
 			  session_id, session->pid, session->uid);
 	return QDF_STATUS_SUCCESS;
-}
-
-/**
- * hdd_find_injection_session() - Find injection session by ID
- * @security_ctx: Security context
- * @session_id: Session identifier to find
- *
- * This function finds an active injection session by its ID.
- *
- * Return: Pointer to session if found, NULL otherwise
- */
-static struct injection_session *hdd_find_injection_session(
-	struct injection_security_ctx *security_ctx, uint32_t session_id)
-{
-	struct injection_session *session;
-	qdf_list_node_t *node;
-	QDF_STATUS status;
-
-	qdf_spin_lock_bh(&security_ctx->session_lock);
-	
-	status = qdf_list_peek_front(&security_ctx->active_sessions, &node);
-	while (QDF_IS_STATUS_SUCCESS(status)) {
-		session = qdf_container_of(node, struct injection_session, node);
-		
-		if (session->session_id == session_id) {
-			qdf_spin_unlock_bh(&security_ctx->session_lock);
-			return session;
-		}
-		
-		status = qdf_list_peek_next(&security_ctx->active_sessions, node, &node);
-	}
-	
-	qdf_spin_unlock_bh(&security_ctx->session_lock);
-	return NULL;
 }
 
 /**
@@ -319,6 +295,9 @@ QDF_STATUS hdd_apply_injection_rate_limit(struct hdd_adapter *adapter)
 	hdd_security_debug("Applying rate limit: current_time=%llu, max_rate=%u, window=%u",
 			   current_time, max_rate, window_ms);
 
+	/* Protect rate-limit state against concurrent injection callers */
+	qdf_spin_lock_bh(&security_ctx->session_lock);
+
 	/* Check if we need to reset the rate limiting window */
 	time_diff = current_time - security_ctx->rate_limit_start_time;
 	if (time_diff >= window_ms) {
@@ -331,6 +310,7 @@ QDF_STATUS hdd_apply_injection_rate_limit(struct hdd_adapter *adapter)
 	/* Check if rate limit is exceeded */
 	if (security_ctx->current_rate_count >= max_rate) {
 		security_ctx->stats.rate_limit_hits++;
+		qdf_spin_unlock_bh(&security_ctx->session_lock);
 		hdd_security_warn("Rate limit exceeded: %u >= %u (window: %u ms)",
 				  security_ctx->current_rate_count, max_rate, window_ms);
 		return QDF_STATUS_E_AGAIN;
@@ -339,6 +319,7 @@ QDF_STATUS hdd_apply_injection_rate_limit(struct hdd_adapter *adapter)
 	/* Increment rate counter */
 	security_ctx->current_rate_count++;
 	security_ctx->last_injection_time = current_time;
+	qdf_spin_unlock_bh(&security_ctx->session_lock);
 
 	hdd_security_debug("Rate limit check passed: count=%u/%u",
 			   security_ctx->current_rate_count, max_rate);
@@ -368,19 +349,32 @@ void hdd_log_injection_activity(struct hdd_adapter *adapter,
 	security_ctx = &adapter->injection_ctx->security_ctx;
 	current_time = hdd_get_current_time_ms();
 
-	/* Find or create session */
-	session = hdd_find_injection_session(security_ctx, req->session_id);
-	if (!session) {
-		if (QDF_IS_STATUS_SUCCESS(hdd_create_injection_session(security_ctx, req->session_id))) {
-			session = hdd_find_injection_session(security_ctx, req->session_id);
-		}
-	}
+	/* Track per-PID/UID session so repeated frames reuse one entry */
+	{
+		pid_t cur_pid = current->pid;
+		uid_t cur_uid = from_kuid(&init_user_ns, current_uid());
+		qdf_list_node_t *node;
+		QDF_STATUS status;
 
-	/* Update session statistics */
-	if (session) {
+		session = NULL;
 		qdf_spin_lock_bh(&security_ctx->session_lock);
-		session->frame_count++;
+		status = qdf_list_peek_front(&security_ctx->active_sessions, &node);
+		while (QDF_IS_STATUS_SUCCESS(status)) {
+			struct injection_session *s = qdf_container_of(
+				node, struct injection_session, node);
+			if (s->pid == cur_pid && s->uid == cur_uid) {
+				s->frame_count++;
+				session = s;
+				break;
+			}
+			status = qdf_list_peek_next(&security_ctx->active_sessions, node, &node);
+		}
+		security_ctx->stats.frames_submitted++;
+		security_ctx->stats.last_inject_time = current_time;
 		qdf_spin_unlock_bh(&security_ctx->session_lock);
+
+		if (!session)
+			hdd_create_injection_session(security_ctx, req->session_id);
 	}
 
 	/* Log injection activity based on configured log level */
@@ -392,10 +386,6 @@ void hdd_log_injection_activity(struct hdd_adapter *adapter,
 		hdd_security_debug("Frame injection: session=%u, len=%u",
 				   req->session_id, req->frame_len);
 	}
-
-	/* Update global statistics */
-	security_ctx->stats.frames_submitted++;
-	security_ctx->stats.last_inject_time = current_time;
 }
 
 /**

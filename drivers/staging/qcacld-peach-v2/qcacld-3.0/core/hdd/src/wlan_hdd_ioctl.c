@@ -7845,6 +7845,10 @@ static int __hdd_ioctl(struct net_device *dev, void __user *data, int cmd)
 			struct injection_stats stats;
 			QDF_STATUS status;
 
+			if (!capable(CAP_NET_RAW) && !capable(CAP_NET_ADMIN)) {
+				ret = -EPERM;
+				break;
+			}
 			if (!data) {
 				ret = -EINVAL;
 				break;
@@ -7853,6 +7857,7 @@ static int __hdd_ioctl(struct net_device *dev, void __user *data, int cmd)
 				ret = -EOPNOTSUPP;
 				break;
 			}
+			memset(&stats, 0, sizeof(stats));
 			status = hdd_get_injection_stats(adapter, &stats);
 			if (QDF_IS_STATUS_ERROR(status)) {
 				ret = qdf_status_to_os_return(status);
