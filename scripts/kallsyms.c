@@ -88,6 +88,9 @@ static bool is_ignored_symbol(const char *name, char type)
 
 	/* KernelSU / susfs symbols, will be removed in compile time when the feature is enabled. */
 	static const char * const ksu_susfs_names[] = {
+		"bb_bprm_set_creds.ksu_sid",
+		"setup_ksu_cred_selinux",
+		"setup_ksu_cred_session_keyring",
 		"OPEN_REDIRECT_HLIST",
 		"SUS_KSTAT_HLIST",
 		"__kcfi_typeid_ksu_uid_policy_get_event_fd",
