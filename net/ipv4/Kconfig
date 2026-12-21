@@ -679,6 +679,18 @@ config TCP_CONG_BBR
 	  AQM schemes that do not provide a delay signal. It requires the fq
 	  ("Fair Queue") pacing packet scheduler.
 
+config TCP_CONG_ROCCET
+	tristate "ROCCET TCP"
+	default n
+	help
+
+	  TCP ROCCET is an RTT-oriented CUBIC extension for 5G and beyond
+	  cellular networks. It keeps CUBIC's window growth function but uses
+	  its own slow start (LAUNCH) in which loss is not a congestion event,
+	  and in congestion avoidance (ORBITER) it detects bufferbloat from
+	  RTT growth (srRTT) and the ACK rate. It periodically probes the
+	  minimum RTT. Based on net/ipv4/tcp_cubic.c, taken from Linux 7.1.
+
 config TCP_CONG_BRUTAL
 	tristate "Brutal TCP congestion control"
 	default n
@@ -729,6 +741,9 @@ choice
 	config DEFAULT_BBR
 		bool "BBR" if TCP_CONG_BBR=y
 
+	config DEFAULT_ROCCET
+		bool "ROCCET" if TCP_CONG_ROCCET=y
+
 	config DEFAULT_BRUTAL
 		bool "brutal" if TCP_CONG_BRUTAL=y
 
@@ -756,6 +771,7 @@ config DEFAULT_TCP_CONG
 	default "dctcp" if DEFAULT_DCTCP
 	default "cdg" if DEFAULT_CDG
 	default "bbr" if DEFAULT_BBR
+	default "roccet" if DEFAULT_ROCCET
 	default "brutal" if DEFAULT_BRUTAL
 	default "cubic"
 
