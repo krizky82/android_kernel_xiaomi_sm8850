@@ -1318,6 +1318,13 @@ static void roccet_control(struct sock *sk, u32 ack, int flag,
 	u32 now = jiffies_to_usecs(tcp_jiffies32);
 	enum roccet_state prev_state = ca->state;
 
+	/* ->cong_control() can run from tcp_ack() on the final ACK of the
+	 * handshake, before tcp_init_transfer() has called roccet_init().
+	 * The private data is still zeroed then, so do nothing yet.
+	 */
+	if (unlikely(!inet_csk(sk)->icsk_ca_initialized))
+		return;
+
 	/* Update ack rate. Even on no new acks/sacks. */
 	update_ack_rate(ca, rs->acked_sacked, now);
 	/* Only update RTT metrics if we have new acks/sacks in order to keep
