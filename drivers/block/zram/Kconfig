@@ -234,3 +234,31 @@ config ZRAM_ANDROID_IOCTL
 	 on a target process's virtual memory areas (VMAs) in zram. Then we can
 	 invokes the corresponding operations like writeback the compressed
 	 pages into the backing device.
+
+config ZRAM_QPACE
+	bool "Offload zram compression to the QTI Page Compression Engine"
+	depends on ZRAM && ARCH_QCOM
+	help
+	  Compress swapped-out pages with the QPaCE hardware block instead of
+	  a software compressor. The engine driver (qpace_drv.ko) is not part
+	  of this kernel: it is the vendor module of the ROM, and zram binds
+	  to its exported functions at run time. If it is not loaded, zram
+	  silently uses software compression.
+
+	  Opt-in at run time: set the zram.qpace module parameter (kernel
+	  command line "zram.qpace=1", or /sys/module/zram/parameters/qpace)
+	  before the disksize of a device is written. Only one device can use
+	  the engine at a time. A device using it cannot use a backing device
+	  or recompression.
+
+	  If unsure, say N.
+
+config ZRAM_QPACE_DEFAULT
+	bool "Use the QPaCE engine by default"
+	depends on ZRAM_QPACE
+	help
+	  Set the zram.qpace parameter on by default, so the first device
+	  whose disksize is written while qpace_drv is available uses the
+	  engine. Boot with zram.qpace=0 to turn it off.
+
+	  If unsure, say N.

@@ -2009,6 +2009,10 @@ static int zgroup_set_bdev(struct zram *zram, struct zgroup_bdev_info *info,
 	int ret;
 	struct zgroup_bdev *d;
 
+	/* QPaCE objects are not in a software compressor format */
+	if (zram->qpace)
+		return -EOPNOTSUPP;
+
 	d = kzalloc(sizeof(struct zgroup_bdev), GFP_KERNEL);
 	if (!d) {
 		ret = -ENOMEM;
