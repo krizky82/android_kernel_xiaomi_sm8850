@@ -54,19 +54,16 @@ static void xswapd_get_events(unsigned long *ret)
 	int cpu;
 	int i;
 
-	cpus_read_lock();
-
 	memset(ret, 0, NR_XSWAPD_ITEMS * sizeof(unsigned long));
 
-	for_each_online_cpu(cpu) {
+	/* Arunika: offline CPUs keep their counts */
+	for_each_possible_cpu(cpu) {
 		struct xswapd_event_state *this = &per_cpu(xswapd_event_states,
 							   cpu);
 
 		for (i = 0; i < NR_XSWAPD_ITEMS; i++)
 			ret[i] += this->event[i];
 	}
-
-	cpus_read_unlock();
 }
 
 #define XCTRL_GET_PARAM(name)			\
@@ -224,6 +221,12 @@ static unsigned long xswapd_shrink_anon(pg_data_t *pgdat,
 	unsigned long shrink_time, shrink_interval, max_shrink_interval;
 	unsigned int reclaim_op = MEMCG_RECLAIM_MAY_SWAP |
 				  MEMCG_RECLAIM_PROACTIVE;
+
+	/*
+	 * Arunika: memcg_anon_pages() reads flushed counters only; the periodic
+	 * flush is a deferrable work and may be late.
+	 */
+	mem_cgroup_flush_stats_ratelimited(NULL);
 
 	shrink_time = jiffies;
 	max_shrink_interval = msecs_to_jiffies(get_memcg_shrink_interval());
@@ -431,12 +434,33 @@ static void xswapd_wb(void)
 static inline void xswapd_wb(void) {}
 #endif
 
+/* Arunika: protects xctrl.press_eventfd[] */
+static DEFINE_SPINLOCK(press_eventfd_lock);
+
+/* Takes over the reference on @ctx and drops the one it replaces */
+static void xswapd_pressure_set(enum xswapd_pressure_state state,
+				struct eventfd_ctx *ctx)
+{
+	struct eventfd_ctx *old;
+	unsigned long flags;
+
+	spin_lock_irqsave(&press_eventfd_lock, flags);
+	old = xctrl.press_eventfd[state];
+	xctrl.press_eventfd[state] = ctx;
+	spin_unlock_irqrestore(&press_eventfd_lock, flags);
+
+	if (old)
+		eventfd_ctx_put(old);
+}
+
 static void xswapd_pressure_signal(enum xswapd_pressure_state state)
 {
-	if (!xctrl.press_eventfd[state])
-		return;
+	unsigned long flags;
 
-	eventfd_signal(xctrl.press_eventfd[state]);
+	spin_lock_irqsave(&press_eventfd_lock, flags);
+	if (xctrl.press_eventfd[state])
+		eventfd_signal(xctrl.press_eventfd[state]);
+	spin_unlock_irqrestore(&press_eventfd_lock, flags);
 	pr_debug("mm press %d ", state);
 }
 
@@ -655,6 +679,14 @@ static int xswapd_notifier_call(struct notifier_block *nb,
 {
 	struct memory_notify *arg = data;
 	int ret;
+
+	/*
+	 * Arunika: NUMA_NO_NODE unless the node gets its first or loses its
+	 * last memory. Otherwise its xswapd stays as it is: adding a block
+	 * started a second thread over the live one, removing one stopped it.
+	 */
+	if (arg->status_change_nid < 0)
+		return NOTIFY_OK;
 
 	switch (action) {
 	case MEM_ONLINE:
@@ -982,7 +1014,7 @@ static ssize_t xswapd_pressure_event_write(struct kernfs_open_file *of,
 	if (IS_ERR(evt_ctx))
 		return PTR_ERR(evt_ctx);
 
-	xctrl.press_eventfd[state] = evt_ctx;
+	xswapd_pressure_set(state, evt_ctx);
 
 	return nbytes;
 }
@@ -1120,6 +1152,8 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 	unsigned long nr_ext, nr_wb, sz_wb, fault_wb, drop_wb;
 #endif
 
+	mem_cgroup_flush_stats(NULL);
+
 	seq_puts(m, "[name] score nr_anon nr_comp sz_comp fault_comp drop_comp last_fault");
 #ifdef CONFIG_XRING_ZRAM_MEMCG_WRITEBACK
 	seq_puts(m, " nr_ext, nr_wb, sz_wb, fault_wb drop_wb");
@@ -1134,7 +1168,7 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 		nr_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_PAGES);
 		sz_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_SIZE);
 		fault_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_FAULT);
-		drop_comp = zgroup_get_memcg_stat(NULL, ZGROUP_OBJ_DROP);
+		drop_comp = zgroup_get_memcg_stat(memcg, ZGROUP_OBJ_DROP);
 
 		seq_printf(m, "[%s] %u %lu %lu %lu %lu %lu %lu",
 			   mctrl->name, mctrl->score,
@@ -1146,7 +1180,7 @@ static int xswapd_iter_stat_show(struct seq_file *m, void *v)
 		nr_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_PAGES);
 		sz_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_SIZE);
 		fault_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_FAULT);
-		drop_wb = zgroup_get_memcg_stat(NULL, ZGROUP_WB_DROP);
+		drop_wb = zgroup_get_memcg_stat(memcg, ZGROUP_WB_DROP);
 
 		seq_printf(m, " %lu %lu %lu %lu %lu",
 			   nr_ext, nr_wb, sz_wb, fault_wb, drop_wb);
@@ -1177,6 +1211,10 @@ static void xswapd_reclaim_pages(struct mem_cgroup *memcg,
 	reclaim_op |= MEMCG_RECLAIM_PROACTIVE;
 
 	while (nr_reclaimed < nr_to_reclaim && !xswapd_stop_reclaim()) {
+		/* Arunika: let the writer be killed or frozen */
+		if (signal_pending(current))
+			break;
+
 		reclaimed_window = try_to_free_mem_cgroup_pages(memcg,
 								reclaim_window,
 								GFP_KERNEL,
@@ -1233,6 +1271,14 @@ static ssize_t xswapd_reclaim_write(struct kernfs_open_file *of, char *buf,
 	/* MB to pages */
 	reclaim_window <<= PAGES_PER_MB_SHIFT;
 	nr_to_reclaim <<= PAGES_PER_MB_SHIFT;
+
+	/*
+	 * Arunika: the counts below cap the request, and only a flush brings
+	 * them up to date. Without it a group that was just filled counts 0
+	 * pages: nothing is reclaimed, but the write succeeds. Not
+	 * mem_cgroup_flush_stats(), which skips small changes.
+	 */
+	cgroup_rstat_flush(memcg->css.cgroup);
 
 	nr_can_reclaim = xswapd_stat_memcg_pages(memcg, type);
 	/* active means both active and inactive are reclaimed */
@@ -1639,7 +1685,7 @@ int xswapd_init(void)
 	ret = cgroup_add_legacy_cftypes(&memory_cgrp_subsys, xswapd_files);
 	if (ret) {
 		pr_err("add xswapd_files fail: %d\n", ret);
-		goto err_cft;
+		goto err_run;
 	}
 
 	ret = xswapd_register_hooks();
@@ -1653,8 +1699,7 @@ int xswapd_init(void)
 	return ret;
 
 err_hook:
-	xswapd_unregister_hooks();
-err_cft:
+	/* Arunika: xswapd_register_hooks() has undone its own */
 	cgroup_rm_cftypes(xswapd_files);
 err_run:
 	stop_swapds();
@@ -1669,10 +1714,14 @@ err:
 
 void xswapd_exit(void)
 {
+	int i;
+
 	xswapd_unregister_hooks();
 	cgroup_rm_cftypes(xswapd_files);
 	stop_swapds();
 	cpuhp_remove_state_nocalls(xctrl.xswapd_cpuhp_state);
 	unregister_memory_notifier(&xswapd_notifier_block);
+	for (i = 0; i < NR_XSWAPD_PRESS_STATE; i++)
+		xswapd_pressure_set(i, NULL);
 	xswapd_free();
 }

@@ -167,6 +167,8 @@ static void vh_mem_cgroup_css_online(void *data,
 {
 	struct memcg_ctrl *mctrl = MEMCG_OEM_DATA(memcg);
 
+	/* also without an mctrl: it can be allocated later */
+	zgroup_reset_memcg_events(memcg);
 	if (!mctrl)
 		return;
 

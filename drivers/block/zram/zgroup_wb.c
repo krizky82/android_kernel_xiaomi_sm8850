@@ -1777,15 +1777,19 @@ static int zgroup_blk_dev_init(struct zgroup_bdev *d,
 		goto out;
 	}
 
-	d->blk_file = blk_file;
-	d->bdev_file = bdev_file;
-	d->blk_dev = blk_dev;
 	d->dev_sz = info->bdev_size;
 	d->nr_exts = info->bdev_size >> ZGROUP_EXT_SHIFT;
 	d->ext_map = kvzalloc(ZGROUP_BITMAP_SIZE(d->nr_exts), GFP_KERNEL);
-	if (!d->ext_map)
-		ret = -ENOMEM;
 	xa_init(&d->managed_ios);
+	if (!d->ext_map) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
+	/* Arunika: last, or zgroup_bdev_free() puts them again after an error */
+	d->blk_file = blk_file;
+	d->bdev_file = bdev_file;
+	d->blk_dev = blk_dev;
 
 out:
 	if (ret) {

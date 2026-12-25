@@ -238,6 +238,8 @@ config ZRAM_ANDROID_IOCTL
 config ZRAM_QPACE
 	bool "Offload zram compression to the QTI Page Compression Engine"
 	depends on ZRAM && ARCH_QCOM
+	# the code shares the zgroup writeback guarded block in zram_drv.c
+	depends on XRING_ZRAM_MEMCG_WRITEBACK
 	help
 	  Compress swapped-out pages with the QPaCE hardware block instead of
 	  a software compressor. The engine driver (qpace_drv.ko) is not part
@@ -248,8 +250,8 @@ config ZRAM_QPACE
 	  Opt-in at run time: set the zram.qpace module parameter (kernel
 	  command line "zram.qpace=1", or /sys/module/zram/parameters/qpace)
 	  before the disksize of a device is written. Only one device can use
-	  the engine at a time. A device using it cannot use a backing device
-	  or recompression.
+	  the engine at a time. A device using it cannot use a backing device;
+	  recompression with a secondary algorithm works.
 
 	  If unsure, say N.
 

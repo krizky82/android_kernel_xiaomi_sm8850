@@ -2622,11 +2622,17 @@ static int read_from_zspool(struct zram *zram, struct page *page, u32 index)
 	} else {
 		dst = kmap_local_page(page);
 #ifdef CONFIG_ZRAM_QPACE
+		/*
+		 * Primary objects of a qpace device are in the engine's format.
+		 * Recompressed ones carry a secondary priority and are decoded
+		 * by that software compressor.
+		 */
 		if (zram->qpace && prio == ZRAM_PRIMARY_COMP) {
 			ret = qpace_urgent_decompress(virt_to_phys(src),
 						      virt_to_phys(dst),
 						      size);
-			ret = ret > 0 ? 0 : (ret ? ret : -EIO);
+			if (ret >= 0)
+				ret = ret == PAGE_SIZE ? 0 : -EIO;
 		} else
 #endif
 		ret = zcomp_decompress(zram->comps[prio], zstrm,
@@ -3302,6 +3308,13 @@ static void zram_compress_success_handler(struct qpace_event_descriptor *ed, int
 	zram_write_finish(zmeta, comp_len, 0, 0);
 }
 
+/*
+ * Held by the compression thread for as long as it calls into the engine, so
+ * that the functions are not unbound under it.
+ */
+static DEFINE_MUTEX(qpace_worker_lock);
+static bool qpace_worker_bound;	/* all of zq is usable */
+
 static int zram_qpace_comp(void *unused)
 {
 	int n_entries_consumed = 0;
@@ -3317,6 +3330,12 @@ static int zram_qpace_comp(void *unused)
 
 	while (!kthread_should_stop()) {
 		wait_for_completion(&comp_control.work_available);
+		mutex_lock(&qpace_worker_lock);
+		/* a wakeup may be left over from a device since reset */
+		if (!qpace_worker_bound) {
+			mutex_unlock(&qpace_worker_lock);
+			continue;
+		}
 		get_qpace();
 
 		/*
@@ -3360,6 +3379,7 @@ static int zram_qpace_comp(void *unused)
 
 wait_for_comp_request:
 		put_qpace();
+		mutex_unlock(&qpace_worker_lock);
 	}
 
 	return 0;
@@ -3580,6 +3600,11 @@ static void zram_qpace_try_enable(struct zram *zram)
 		goto unbind;
 	}
 #endif
+	if (zram->zgroup_bdev) {
+		pr_info("QPaCE not used for %s: zgroup backing device set\n",
+			zram->disk->disk_name);
+		goto unbind;
+	}
 	if (zram_qpace_init_resources())
 		goto unbind;
 
@@ -3592,6 +3617,9 @@ static void zram_qpace_try_enable(struct zram *zram)
 		goto unbind;
 	}
 
+	mutex_lock(&qpace_worker_lock);
+	qpace_worker_bound = true;
+	mutex_unlock(&qpace_worker_lock);
 	zram->qpace = true;
 	qpace_owner = zram;
 	pr_info("%s uses the QPaCE compression engine\n",
@@ -3622,7 +3650,18 @@ static void zram_qpace_disable(struct zram *zram)
 	mutex_lock(&qpace_owner_lock);
 	if (qpace_owner == zram) {
 		qpace_owner = NULL;
+		/*
+		 * All writes have completed, but the timer may still be armed
+		 * and the thread may still be finishing its last batch.
+		 */
+		timer_delete_sync(&comp_control.work_available_timer);
+		spin_lock_irq(&comp_control.work_available_lock);
+		WRITE_ONCE(comp_control.queue_non_empty, false);
+		spin_unlock_irq(&comp_control.work_available_lock);
+		mutex_lock(&qpace_worker_lock);
+		qpace_worker_bound = false;
 		zram_qpace_unbind();
+		mutex_unlock(&qpace_worker_lock);
 	}
 	mutex_unlock(&qpace_owner_lock);
 }
@@ -3635,9 +3674,6 @@ static void zram_qpace_disable(struct zram *zram)
 static int scan_slots_for_recompress(struct zram *zram, u32 mode, u32 prio_max,
 				     struct zram_pp_ctl *ctl)
 {
-	if (zram->qpace)
-		return 0;
-
 	unsigned long nr_pages = zram->disksize >> PAGE_SHIFT;
 	struct zram_pp_slot *pps = NULL;
 	unsigned long index;
@@ -3983,9 +4019,6 @@ static ssize_t recompress_store(struct device *dev,
 	u32 mode = 0, threshold = 0;
 	u32 prio, prio_max;
 	ssize_t ret;
-
-	if (zram->qpace)
-		return -EOPNOTSUPP;
 
 	prio = ZRAM_SECONDARY_COMP;
 	prio_max = zram->num_active_comps;

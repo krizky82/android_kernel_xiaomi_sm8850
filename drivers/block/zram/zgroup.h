@@ -245,6 +245,7 @@ void zgroup_stats_obj_size_dec(struct zram_group *zgroup,
 			       unsigned short gid, size_t size);
 unsigned long zgroup_get_memcg_stat(struct mem_cgroup *memcg,
 				    enum zgroup_stat_item item);
+void zgroup_reset_memcg_events(struct mem_cgroup *memcg);
 bool zgroup_get_enable(void);
 void zgroup_add_obj(struct zram_group *zgroup, u32 idx, u16 gid);
 void zgroup_del_obj(struct zram_group *zgroup, u32 idx, u16 gid);
