@@ -1270,8 +1270,27 @@ static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	unsigned int depth = nrr;
 	u8 level, pct;
 
-	if ((op_is_sync(opf) && !op_is_write(opf)) || !adios_fg_active(ad))
+	if (op_is_sync(opf) && !op_is_write(opf)) {
+		/*
+		 * Open the window before this read waits for a tag: until it
+		 * is inserted, writers could go on taking every free one. Only
+		 * the first read after a pause pays for the level lookup.
+		 */
+		if (!adios_fg_active(ad) &&
+		    adios_current_level(ad, get_current_ioprio(), opf, false) <= 1)
+			WRITE_ONCE(ad->fg_last_jiffies, jiffies);
 		return;
+	}
+	if (!adios_fg_active(ad)) {
+		/*
+		 * No foreground I/O: no caps, except for an eighth of the tags
+		 * kept free. Without it the next foreground read queues behind
+		 * every writer already waiting for a tag (those keep the depth
+		 * they came with).
+		 */
+		data->shallow_depth = max(1U, nrr - nrr / 8);
+		return;
+	}
 
 	level = adios_current_level(ad, get_current_ioprio(), opf, false);
 	pct = READ_ONCE(ad->level_depth_pct[level]);
