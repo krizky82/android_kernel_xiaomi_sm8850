@@ -32,7 +32,7 @@
 #include "blk-mq.h"
 #include "blk-mq-sched.h"
 
-#define ADIOS_VERSION "3.3.0+fg9"
+#define ADIOS_VERSION "3.3.0+fg10"
 
 /* Android / HyperOS I/O levels (Arunika, "+fg"):
  *
@@ -215,6 +215,7 @@ enum adios_optype {
 	ADIOS_OTHER   = 3,
 	ADIOS_OPTYPES = 4,
 };
+#define ADIOS_LM_OPTYPES ADIOS_OTHER	/* READ, WRITE, DISCARD only */
 
 // Latency targets for each operation type
 static u64 default_latency_target[ADIOS_OPTYPES] = {
@@ -258,10 +259,13 @@ enum adios_state_flags {
 	ADIOS_STATE_DL_1      = 1U << 3,
 	ADIOS_STATE_BQ_PAGE_0 = 1U << 4,
 	ADIOS_STATE_BQ_PAGE_1 = 1U << 5,
+	ADIOS_STATE_FG_0      = 1U << 6,
+	ADIOS_STATE_FG_1      = 1U << 7,
 };
 #define ADIOS_STATE_PQ 0
 #define ADIOS_STATE_DL 2
 #define ADIOS_STATE_BQ 4
+#define ADIOS_STATE_FG 6
 
 // Temporal granularity of the deadline tree node (dl_group)
 #define ADIOS_QUANTUM_SHIFT 20
@@ -316,6 +320,8 @@ struct latency_model {
 	u32 lm_shrink_at_kreqs;
 	u32 lm_shrink_at_gbytes;
 	u8  lm_shrink_resist;
+	bool dirty;		/* new per-CPU samples since last update */
+	bool has_aggr;		/* unconsumed samples in aggr (under update_lock) */
 };
 
 struct adios_pcpu_completion {
@@ -339,13 +345,13 @@ struct adios_data {
 
 	// fg3: urgent synchronous reads bypassing the batch queues
 	struct list_head fg_queue[2];		// by level (0, 1); pq_lock
-	atomic_t fg_queued;
 	u32 fg_streak;		// bypasses in a row; approximate under races
 	u8  fg_bypass;
 	u32 fg_bypass_burst;
 	atomic64_t fg_bypassed;
-	unsigned long fg_last_jiffies;	// fg7: last level 0-1 sync read
-	u32 fg_active_window_ms;	// fg7: hysteresis window (0 = always limit)
+	unsigned long fg_last_jiffies;		// fg7: last level 0-1 sync read
+	unsigned long fg_active_window_jiffies;	// precomputed from ms (0 = always)
+	u32 fg_active_window_ms;		// fg7: hysteresis window (0 = always limit)
 
 	// fg3: last completion on the device (any CPU), 0 = queue went idle
 	atomic64_t last_completed_ns;
@@ -369,13 +375,15 @@ struct adios_data {
 	bool models_stable;
 
 	u64 global_latency_window;
+	u64 bq_refill_threshold;	/* precomputed window * ratio / 100 */
 	u64 compliance_flags;
 	u64 latency_target[ADIOS_OPTYPES];
 	u32 batch_limit[ADIOS_OPTYPES];
 	u32 batch_actual_max_size[ADIOS_OPTYPES];
 	u32 batch_actual_max_total;
-	u32 async_depth;
-	u8  async_depth_pct;	// fg3.3: share of tags writes/async may hold
+	u32 async_depth;		/* precomputed tag cap for writes/async */
+	u32 idle_write_depth;		/* precomputed tag cap when fg is idle */
+	u8  async_depth_pct;		// fg3.3: share of tags writes/async may hold
 	u32 lat_model_latency_limit;
 	u8  bq_refill_below_ratio;
 	u8  is_rotational;
@@ -389,14 +397,12 @@ struct adios_data {
 	u8  bq_batch_order[ADIOS_BQ_PAGES];
 	spinlock_t bq_lock;
 
-
-	struct latency_model latency_model[ADIOS_OPTYPES];
+	struct latency_model latency_model[ADIOS_LM_OPTYPES];
 	struct timer_list update_timer;
 
 	union adios_in_flight_rqs in_flight_rqs;
-	atomic64_t total_pred_lat;
 
-	struct adios_pcpu_completion __percpu *pcpu_completion;
+	struct adios_pcpu_completion __percpu *pcpu_completion; /* rotational only */
 
 	struct kmem_cache *rq_data_cache;
 	mempool_t *rq_data_pool;
@@ -404,6 +410,7 @@ struct adios_data {
 	// Android / HyperOS I/O levels
 	struct adios_level_map __rcu *level_map;
 	s64 level_shift[ADIOS_LEVELS];		// ns, < 0 = earlier deadline
+	u32 level_depth[ADIOS_LEVELS];		// precomputed tag cap per level
 	u8  level_depth_pct[ADIOS_LEVELS];
 	int inherit_nice;
 	atomic64_t level_rqs[ADIOS_LEVELS];
@@ -431,24 +438,26 @@ struct dl_group {
 	struct rb_node node;
 	struct list_head rqs;
 	u64 deadline;
-} __attribute__((aligned(64)));
+};
 
 // Structure to hold scheduler-specific data for each request
 struct adios_rq_data {
-	/* fg5: storage for the deadline group this request created; see
-	 * add_to_dl_tree(). Never allocated, so inserting cannot fail. */
-	struct dl_group grp;
-	struct list_head dl_node;
-
+	/* Hot fields fit in cache line 0 (49 bytes); fg/prio requests never
+	 * touch grp in cache line 1. */
 	struct request *rq;
 	u64 deadline;
 	u64 pred_lat;
+	struct list_head dl_node;
 	u32 block_size;
+	u8  level;	// Android / HyperOS I/O level (see "+fg" above)
 	bool managed;
 	bool on_dl_tree;
 	bool async_tier;	// fg5: Tier-3 (asynchronous), set on insert
 	bool sync;	// fg9: REQ_SYNC, own or from a merged request
-	u8  level;	// Android / HyperOS I/O level (see "+fg" above)
+
+	/* fg5: storage for the deadline group this request created; see
+	 * add_to_dl_tree(). Never allocated, so inserting cannot fail. */
+	struct dl_group grp ____cacheline_aligned;
 } __attribute__((aligned(64)));
 
 static const int adios_prio_to_wmult[40] = {
@@ -464,14 +473,6 @@ static const int adios_prio_to_wmult[40] = {
 
 static inline bool compliant(struct adios_data *ad, u32 flag) {
 	return ad->compliance_flags & flag;
-}
-
-// Count the number of entries in aggregated small buckets
-static u64 lm_count_small_entries(struct latency_bucket_small *buckets) {
-	u64 total_weight = 0;
-	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++)
-		total_weight += buckets[i].sum_of_weights;
-	return total_weight;
 }
 
 // Update the small buckets in the latency model from aggregated data
@@ -537,14 +538,6 @@ static bool lm_update_small_buckets(struct latency_model *model,
 	params->small_count     += sum_weight;
 
 	return true;
-}
-
-// Count the number of entries in aggregated large buckets
-static u64 lm_count_large_entries(struct latency_bucket_large *buckets) {
-	u64 total_weight = 0;
-	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++)
-		total_weight += buckets[i].sum_of_weights;
-	return total_weight;
 }
 
 // Update the large buckets in the latency model from aggregated data
@@ -639,14 +632,16 @@ static void lm_reset_pcpu_buckets(struct latency_model *model) {
 		reset_buckets(per_cpu_ptr(model->pcpu_snapshot, cpu));
 	}
 	reset_buckets(model->aggr);	/* fg6 */
+	WRITE_ONCE(model->dirty, false);
+	WRITE_ONCE(model->has_aggr, false);
 }
 
 // Update the latency model parameters and statistics
 static void latency_model_update(
 		struct adios_data *ad, struct latency_model *model) {
 	u64 now;
-	u64 small_weight, large_weight;
-	bool time_elapsed;
+	u64 small_weight = 0, large_weight = 0;
+	bool time_elapsed, do_small, do_large;
 	bool small_processed = false, large_processed = false;
 	struct lm_buckets *aggr = model->aggr;
 	struct latency_bucket_small *asb;
@@ -656,77 +651,103 @@ static void latency_model_update(
 	int cpu;
 	struct latency_model_params *old_params, *new_params;
 
+	/* Fast path: nothing new on any CPU and nothing pending in aggr */
+	if (!READ_ONCE(model->dirty) && !READ_ONCE(model->has_aggr))
+		return;
+
 	spin_lock_irqsave(&model->update_lock, flags);
 
 	old_params = rcu_dereference_protected(model->params,
 				lockdep_is_held(&model->update_lock));
-	new_params = kmemdup(old_params, sizeof(*new_params), GFP_ATOMIC);
-	if (!new_params) {
+
+	if (READ_ONCE(model->dirty)) {
+		WRITE_ONCE(model->dirty, false);
+		smp_mb();
+
+		// Aggregate deltas from all CPUs using snapshot-delta method.
+		// Per-CPU counters increase monotonically; delta = current - snapshot.
+		for_each_possible_cpu(cpu) {
+			pcpu_b = per_cpu_ptr(model->pcpu_buckets, cpu);
+			snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
+
+			for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
+				/* fg6: the other CPU's counters are read without a lock and
+				 * can be seen at different times; add every delta, so what
+				 * a torn read misses now is counted on the next update
+				 * (upstream dropped a latency delta seen without weight) */
+				u64 sw  = READ_ONCE(pcpu_b->small_bucket[i].sum_of_weights);
+				u64 sl  = READ_ONCE(pcpu_b->small_bucket[i].weighted_sum_latency);
+				u64 dsw = sw - snap->small_bucket[i].sum_of_weights;
+				u64 dsl = sl - snap->small_bucket[i].weighted_sum_latency;
+				snap->small_bucket[i].sum_of_weights = sw;
+				snap->small_bucket[i].weighted_sum_latency = sl;
+				asb = &aggr->small_bucket[i];
+				asb->sum_of_weights += dsw;
+				asb->weighted_sum_latency += dsl;
+
+				u64 lw  = READ_ONCE(pcpu_b->large_bucket[i].sum_of_weights);
+				u64 ll  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_latency);
+				u64 lb  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_block_size);
+				u64 dlw = lw - snap->large_bucket[i].sum_of_weights;
+				u64 dll = ll - snap->large_bucket[i].weighted_sum_latency;
+				u64 dlb = lb - snap->large_bucket[i].weighted_sum_block_size;
+				snap->large_bucket[i].sum_of_weights = lw;
+				snap->large_bucket[i].weighted_sum_latency = ll;
+				snap->large_bucket[i].weighted_sum_block_size = lb;
+				alb = &aggr->large_bucket[i];
+				alb->sum_of_weights += dlw;
+				alb->weighted_sum_latency += dll;
+				alb->weighted_sum_block_size += dlb;
+			}
+		}
+	}
+
+	// Count the number of entries in aggregated buckets in a single pass
+	for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
+		small_weight += aggr->small_bucket[i].sum_of_weights;
+		large_weight += aggr->large_bucket[i].sum_of_weights;
+	}
+
+	// Whether enough time has elapsed since the last update
+	now = jiffies;
+	time_elapsed = unlikely(!old_params->base) ||
+		time_after_eq((unsigned long)now,
+			      (unsigned long)old_params->last_update_jiffies +
+			      msecs_to_jiffies(LM_INTERVAL_THRESHOLD));
+
+	do_small = small_weight && (time_elapsed ||
+		LM_SAMPLES_THRESHOLD <= small_weight || !old_params->base);
+	do_large = large_weight && (time_elapsed ||
+		LM_SAMPLES_THRESHOLD <= large_weight || !old_params->slope);
+
+	if (!do_small && !do_large && !time_elapsed) {
+		WRITE_ONCE(model->has_aggr, small_weight || large_weight);
 		spin_unlock_irqrestore(&model->update_lock, flags);
 		return;
 	}
 
-	// Aggregate deltas from all CPUs using snapshot-delta method.
-	// Per-CPU counters increase monotonically; we compute delta = current - snapshot.
-	for_each_possible_cpu(cpu) {
-		pcpu_b = per_cpu_ptr(model->pcpu_buckets, cpu);
-		snap   = per_cpu_ptr(model->pcpu_snapshot, cpu);
-
-		for (u8 i = 0; i < LM_LAT_BUCKET_COUNT; i++) {
-			/* fg6: the other CPU's counters are read without a lock and
-			 * can be seen at different times; add every delta, so what
-			 * a torn read misses now is counted on the next update
-			 * (upstream dropped a latency delta seen without weight) */
-			u64 sw  = READ_ONCE(pcpu_b->small_bucket[i].sum_of_weights);
-			u64 sl  = READ_ONCE(pcpu_b->small_bucket[i].weighted_sum_latency);
-			u64 dsw = sw - snap->small_bucket[i].sum_of_weights;
-			u64 dsl = sl - snap->small_bucket[i].weighted_sum_latency;
-			snap->small_bucket[i].sum_of_weights = sw;
-			snap->small_bucket[i].weighted_sum_latency = sl;
-			asb = &aggr->small_bucket[i];
-			asb->sum_of_weights += dsw;
-			asb->weighted_sum_latency += dsl;
-
-			u64 lw  = READ_ONCE(pcpu_b->large_bucket[i].sum_of_weights);
-			u64 ll  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_latency);
-			u64 lb  = READ_ONCE(pcpu_b->large_bucket[i].weighted_sum_block_size);
-			u64 dlw = lw - snap->large_bucket[i].sum_of_weights;
-			u64 dll = ll - snap->large_bucket[i].weighted_sum_latency;
-			u64 dlb = lb - snap->large_bucket[i].weighted_sum_block_size;
-			snap->large_bucket[i].sum_of_weights = lw;
-			snap->large_bucket[i].weighted_sum_latency = ll;
-			snap->large_bucket[i].weighted_sum_block_size = lb;
-			alb = &aggr->large_bucket[i];
-			alb->sum_of_weights += dlw;
-			alb->weighted_sum_latency += dll;
-			alb->weighted_sum_block_size += dlb;
-		}
+	new_params = kmemdup(old_params, sizeof(*new_params), GFP_ATOMIC);
+	if (!new_params) {
+		WRITE_ONCE(model->has_aggr, small_weight || large_weight);
+		spin_unlock_irqrestore(&model->update_lock, flags);
+		return;
 	}
 
-	// Count the number of entries in aggregated buckets
-	small_weight = lm_count_small_entries(aggr->small_bucket);
-	large_weight = lm_count_large_entries(aggr->large_bucket);
-
-	// Whether enough time has elapsed since the last update
-	now = jiffies;
-	time_elapsed = unlikely(!new_params->base) ||
-		new_params->last_update_jiffies +
-		msecs_to_jiffies(LM_INTERVAL_THRESHOLD) <= now;
-
 	// Update small buckets
-	if (small_weight && (time_elapsed ||
-			LM_SAMPLES_THRESHOLD <= small_weight || !new_params->base)) {
+	if (do_small) {
 		small_processed = lm_update_small_buckets(model, new_params,
 			aggr->small_bucket, small_weight, !new_params->base);
 		memset(&aggr->small_bucket[0], 0, sizeof(aggr->small_bucket));
+		small_weight = 0;
 	}
 	// Update large buckets
-	if (large_weight && (time_elapsed ||
-			LM_SAMPLES_THRESHOLD <= large_weight || !new_params->slope)) {
+	if (do_large) {
 		large_processed = lm_update_large_buckets(model, new_params,
 			aggr->large_bucket, large_weight, !new_params->slope);
 		memset(&aggr->large_bucket[0], 0, sizeof(aggr->large_bucket));
+		large_weight = 0;
 	}
+	WRITE_ONCE(model->has_aggr, small_weight || large_weight);
 
 	// Update the base parameter if small bucket was processed
 	if (small_processed && likely(new_params->small_count))
@@ -758,17 +779,16 @@ static u8 lm_input_bucket_index(u64 measured, u64 predicted) {
 	 * to 63) while 5x restarted at 55, so 4.3-5x sorted above 5x+.
 	 */
 	if (measured < predicted * 2)
-		bucket_index = div_u64((measured * 20), predicted);
+		bucket_index = div_u64(measured * 20, predicted);
 	else if (measured < predicted * 5)
 		bucket_index = div_u64((measured - predicted * 2) * 5,
 				       predicted) + 40;
+	else if (measured >= predicted * 14)
+		return LM_LAT_BUCKET_COUNT - 1;
 	else
 		bucket_index = div_u64(measured - predicted * 5, predicted) + 55;
 
-	if (bucket_index >= LM_LAT_BUCKET_COUNT)
-		bucket_index = LM_LAT_BUCKET_COUNT - 1;
-
-	return (u8)bucket_index;
+	return (u8)min_t(u32, bucket_index, LM_LAT_BUCKET_COUNT - 1);
 }
 
 // Input latency data into the latency model
@@ -779,39 +799,34 @@ static void latency_model_input(struct adios_data *ad,
 	u8 bucket_index;
 	struct lm_buckets *buckets;
 	u64 current_base;
-	struct latency_model_params *params;
-
-	local_irq_save(flags);
-	buckets = per_cpu_ptr(model->pcpu_buckets, __smp_processor_id());
 
 	rcu_read_lock();
-	params = rcu_dereference(model->params);
-	current_base = params->base;
+	current_base = rcu_dereference(model->params)->base;
 	rcu_read_unlock();
 
 	if (block_size <= LM_BLOCK_SIZE_THRESHOLD) {
-		// Handle small requests
 		bucket_index = lm_input_bucket_index(latency, current_base ?: 1);
 
+		local_irq_save(flags);
+		buckets = this_cpu_ptr(model->pcpu_buckets);
 		buckets->small_bucket[bucket_index].sum_of_weights += weight;
 		buckets->small_bucket[bucket_index].weighted_sum_latency +=
 			latency * weight;
-
 		local_irq_restore(flags);
 
-		if (unlikely(!current_base)) {
+		if (!READ_ONCE(model->dirty))
+			smp_store_release(&model->dirty, true);
+
+		if (unlikely(!current_base))
 			latency_model_update(ad, model);
-			return;
-		}
 	} else {
-		// Handle large requests
-		if (!current_base || !pred_lat) {
-			local_irq_restore(flags);
+		if (!current_base || !pred_lat)
 			return;
-		}
 
 		bucket_index = lm_input_bucket_index(latency, pred_lat);
 
+		local_irq_save(flags);
+		buckets = this_cpu_ptr(model->pcpu_buckets);
 		buckets->large_bucket[bucket_index].sum_of_weights += weight;
 		buckets->large_bucket[bucket_index].weighted_sum_latency +=
 			latency * weight;
@@ -819,8 +834,10 @@ static void latency_model_input(struct adios_data *ad,
 		 * which is what latency_model_predict() multiplies it by */
 		buckets->large_bucket[bucket_index].weighted_sum_block_size +=
 			(u64)(block_size - LM_BLOCK_SIZE_THRESHOLD) * weight;
-
 		local_irq_restore(flags);
+
+		if (!READ_ONCE(model->dirty))
+			smp_store_release(&model->dirty, true);
 	}
 }
 
@@ -1248,12 +1265,29 @@ static u8 adios_current_level(struct adios_data *ad, unsigned short ioprio,
 }
 
 static inline bool adios_fg_active(struct adios_data *ad) {
-	u32 win = READ_ONCE(ad->fg_active_window_ms);
+	unsigned long win = READ_ONCE(ad->fg_active_window_jiffies);
 
 	if (!win)
 		return true;
-	return time_before(jiffies,
-			   READ_ONCE(ad->fg_last_jiffies) + msecs_to_jiffies(win));
+	return time_before(jiffies, READ_ONCE(ad->fg_last_jiffies) + win);
+}
+
+static void adios_update_depths(struct adios_data *ad, unsigned int nrr) {
+	WRITE_ONCE(ad->idle_write_depth, max(1U, nrr - nrr / 8));
+	WRITE_ONCE(ad->async_depth,
+		   max(1U, nrr * READ_ONCE(ad->async_depth_pct) / 100));
+	for (int i = 0; i < ADIOS_LEVELS; i++) {
+		u8 pct = READ_ONCE(ad->level_depth_pct[i]);
+
+		WRITE_ONCE(ad->level_depth[i],
+			   pct < 100 ? max(1U, nrr * pct / 100) : nrr);
+	}
+}
+
+static inline void adios_update_bq_refill_threshold(struct adios_data *ad) {
+	WRITE_ONCE(ad->bq_refill_threshold,
+		   div_u64(ad->global_latency_window *
+			   ad->bq_refill_below_ratio, 100));
 }
 
 /*
@@ -1266,9 +1300,8 @@ static inline bool adios_fg_active(struct adios_data *ad) {
  */
 static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 	struct adios_data *ad = data->q->elevator->elevator_data;
-	const unsigned int nrr = data->q->nr_requests;
-	unsigned int depth = nrr;
-	u8 level, pct;
+	unsigned int depth;
+	u8 level;
 
 	if (op_is_sync(opf) && !op_is_write(opf)) {
 		/*
@@ -1288,18 +1321,14 @@ static void adios_limit_depth(blk_opf_t opf, struct blk_mq_alloc_data *data) {
 		 * every writer already waiting for a tag (those keep the depth
 		 * they came with).
 		 */
-		data->shallow_depth = max(1U, nrr - nrr / 8);
+		data->shallow_depth = READ_ONCE(ad->idle_write_depth);
 		return;
 	}
 
 	level = adios_current_level(ad, get_current_ioprio(), opf, false);
-	pct = READ_ONCE(ad->level_depth_pct[level]);
-	if (pct < 100)
-		depth = max(1U, nrr * pct / 100);
-	depth = min(depth, max(1U, nrr *
-			READ_ONCE(ad->async_depth_pct) / 100));
-
-	if (depth < nrr)
+	depth = min(READ_ONCE(ad->level_depth[level]),
+		    READ_ONCE(ad->async_depth));
+	if (depth < data->q->nr_requests)
 		data->shallow_depth = depth;
 }
 
@@ -1315,8 +1344,7 @@ static void adios_depth_updated(struct blk_mq_hw_ctx *hctx) {
 	 * the writes wait inside the scheduler holding tags; with all tags
 	 * held, a foreground read waited 100-300 ms just to get one.
 	 */
-	ad->async_depth = max_t(u32, 1, q->nr_requests *
-				READ_ONCE(ad->async_depth_pct) / 100);
+	adios_update_depths(ad, q->nr_requests);
 
 	/* per-level depths can go down to one tag per word, so tell sbitmap
 	 * the minimum (as 6.6's mq-deadline does) to keep wakeups correct */
@@ -1362,6 +1390,10 @@ static void adios_refresh_rq_size(struct adios_data *ad, struct request *rq) {
 	u8 optype = adios_optype(rq);
 
 	rd->block_size = blk_rq_bytes(rq);
+	if (unlikely(optype >= ADIOS_LM_OPTYPES)) {
+		rd->pred_lat = 0;
+		return;
+	}
 	rd->pred_lat =
 		latency_model_predict(&ad->latency_model[optype], rd->block_size);
 	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
@@ -1475,8 +1507,11 @@ static bool adios_bio_merge(struct request_queue *q, struct bio *bio,
 	      (ADIOS_STATE_DL_0 | ADIOS_STATE_DL_1)))
 		return false;
 
-	/* looked up before taking the lock: it calls into cgroup and QoS */
-	level = adios_current_level(ad, bio->bi_ioprio, bio->bi_opf, false);
+	/* only sync bios check merge_level in adios_allow_merge(); skip
+	 * cgroup + QoS lookup for async writes */
+	level = op_is_sync(bio->bi_opf) ?
+		adios_current_level(ad, bio->bi_ioprio, bio->bi_opf, false) :
+		ADIOS_LEVEL_DEFAULT;
 
 	/* fg3: wait for the lock like mq-deadline; a trylock dropped merges
 	 * under contention and turned them into extra small requests */
@@ -1536,6 +1571,7 @@ static void insert_to_prio_queue(struct adios_data *ad,
  */
 static void insert_to_fg_queue(struct adios_data *ad, struct request *rq) {
 	struct adios_rq_data *rd = get_rq_data(rq);
+	u8 fg_idx = !!rd->level;
 	union adios_in_flight_rqs ifr = {
 		.count          = 1,
 		.total_pred_lat = rd->pred_lat,
@@ -1544,8 +1580,11 @@ static void insert_to_fg_queue(struct adios_data *ad, struct request *rq) {
 	atomic64_add(ifr.scalar, &ad->in_flight_rqs.atomic);
 	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
 		/* fg5: one queue per level, see dispatch_from_fg() */
-		list_add_tail(&rq->queuelist, &ad->fg_queue[!!rd->level]);
-		atomic_inc(&ad->fg_queued);
+		bool was_empty = list_empty(&ad->fg_queue[fg_idx]);
+
+		list_add_tail(&rq->queuelist, &ad->fg_queue[fg_idx]);
+		if (was_empty)
+			set_adios_state(ad, ADIOS_STATE_FG, fg_idx, true);
 	}
 	atomic64_inc(&ad->fg_bypassed);
 }
@@ -1575,72 +1614,16 @@ static void adios_settle_level(struct adios_data *ad,
 		WRITE_ONCE(ad->fg_last_jiffies, jiffies);
 }
 
-// Insert a request into the scheduler (after Read & Write models stabilized)
-static void insert_request_post_stability(struct blk_mq_hw_ctx *hctx,
-		struct request *rq, blk_insert_t insert_flags, struct list_head *free) {
-	struct request_queue *q = hctx->queue;
-	struct adios_data *ad = q->elevator->elevator_data;
-	struct adios_rq_data *rd = get_rq_data(rq);
-	u8 optype = adios_optype(rq);
-
-	rd->managed = true;
-	rd->sync = rq->cmd_flags & REQ_SYNC;
-	adios_settle_level(ad, rd, rq);
-	rd->block_size = blk_rq_bytes(rq);
-	rd->pred_lat =
-		latency_model_predict(&ad->latency_model[optype], rd->block_size);
-	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
-		rd->pred_lat = ad->lat_model_latency_limit;
-
-	/* Tier-0: BLK_MQ_INSERT_AT_HEAD Requests */
-	if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
-		insert_to_prio_queue(ad, rq, 0);
-		return;
-	}
-
-	/*
-	 * fg3: the app on screen should not wait behind a filled batch.
-	 * Reads are synchronous by nature (op_is_sync() is true for every
-	 * read) and usually do not carry REQ_SYNC, so test the op only.
-	 */
-	if (READ_ONCE(ad->fg_bypass) && rd->level <= 1 &&
-	    optype == ADIOS_READ) {
-		insert_to_fg_queue(ad, rq);
-		return;
-	}
-
-	if (merge_or_insert_to_dl_tree(ad, rq, q, free))
-		return;
-}
-
-// Insert a request into the scheduler (before Read & Write models stabilizes)
-static void insert_request_pre_stability(struct blk_mq_hw_ctx *hctx,
-		struct request *rq, blk_insert_t insert_flags, struct list_head *free) {
-	struct adios_data *ad = hctx->queue->elevator->elevator_data;
-	struct adios_rq_data *rd = get_rq_data(rq);
-	u8 optype = adios_optype(rq);
-	u8 pq_idx = !(insert_flags & BLK_MQ_INSERT_AT_HEAD);
-	bool stable = false;
-
-	rd->managed = true;
-	rd->sync = rq->cmd_flags & REQ_SYNC;
-	adios_settle_level(ad, rd, rq);
-	rd->block_size = blk_rq_bytes(rq);
-	rd->pred_lat =
-		latency_model_predict(&ad->latency_model[optype], rd->block_size);
-	if (unlikely(rd->pred_lat > ad->lat_model_latency_limit))
-		rd->pred_lat = ad->lat_model_latency_limit;
-
-	insert_to_prio_queue(ad, rq, pq_idx);
+static void adios_check_models_stable(struct adios_data *ad) {
+	bool stable;
 
 	rcu_read_lock();
-	if (rcu_dereference(ad->latency_model[ADIOS_READ].params)->base > 0 &&
-		rcu_dereference(ad->latency_model[ADIOS_WRITE].params)->base > 0)
-			stable = true;
+	stable = rcu_dereference(ad->latency_model[ADIOS_READ].params)->base > 0 &&
+		 rcu_dereference(ad->latency_model[ADIOS_WRITE].params)->base > 0;
 	rcu_read_unlock();
 
 	if (stable)
-		ad->models_stable = true;
+		WRITE_ONCE(ad->models_stable, true);
 }
 
 /*
@@ -1666,26 +1649,69 @@ static void adios_insert_requests(struct blk_mq_hw_ctx *hctx,
 				   blk_insert_t insert_flags) {
 	struct request_queue *q = hctx->queue;
 	struct adios_data *ad = q->elevator->elevator_data;
-	struct request *rq;
-	bool stop = false;
+	struct request *rq, *next;
+	LIST_HEAD(dl_list);
 	LIST_HEAD(free);
 
-	do {
-	scoped_guard(spinlock_irqsave, &ad->lock)
-	for (int i = 0; i < ADIOS_MAX_INSERTS_PER_LOCK; i++) {
-		if (list_empty(list)) {
-			stop = true;
-			break;
-		}
-		rq = list_first_entry(list, struct request, queuelist);
+	/*
+	 * Handle requeued, AT_HEAD, fg_bypass, and pre-stability requests
+	 * without taking ad->lock (they only need ad->pq_lock), and compute
+	 * level/size/pred_lat outside ad->lock. Keeps urgent foreground reads
+	 * off the background merge/batch lock.
+	 */
+	list_for_each_entry_safe(rq, next, list, queuelist) {
+		struct adios_rq_data *rd = get_rq_data(rq);
+
 		list_del_init(&rq->queuelist);
-		if (unlikely(get_rq_data(rq)->managed))
+		if (unlikely(rd->managed)) {
 			reinsert_requeued(ad, rq);
-		else if (likely(ad->models_stable))
-			insert_request_post_stability(hctx, rq, insert_flags, &free);
-		else
-			insert_request_pre_stability(hctx, rq, insert_flags, &free);
-	}} while (!stop);
+			continue;
+		}
+
+		rd->managed = true;
+		rd->sync = rq->cmd_flags & REQ_SYNC;
+		adios_settle_level(ad, rd, rq);
+		adios_refresh_rq_size(ad, rq);
+
+		if (unlikely(!READ_ONCE(ad->models_stable))) {
+			insert_to_prio_queue(ad, rq,
+					     !(insert_flags & BLK_MQ_INSERT_AT_HEAD));
+			adios_check_models_stable(ad);
+			continue;
+		}
+
+		/* Tier-0: BLK_MQ_INSERT_AT_HEAD Requests */
+		if (insert_flags & BLK_MQ_INSERT_AT_HEAD) {
+			insert_to_prio_queue(ad, rq, 0);
+			continue;
+		}
+
+		/*
+		 * fg3: the app on screen should not wait behind a filled batch.
+		 * Reads are synchronous by nature (op_is_sync() is true for
+		 * every read) and usually do not carry REQ_SYNC, so test the
+		 * op only.
+		 */
+		if (READ_ONCE(ad->fg_bypass) && rd->level <= 1 &&
+		    adios_optype(rq) == ADIOS_READ) {
+			insert_to_fg_queue(ad, rq);
+			continue;
+		}
+
+		list_add_tail(&rq->queuelist, &dl_list);
+	}
+
+	while (!list_empty(&dl_list)) {
+		scoped_guard(spinlock_irqsave, &ad->lock) {
+			for (int i = 0; i < ADIOS_MAX_INSERTS_PER_LOCK &&
+					!list_empty(&dl_list); i++) {
+				rq = list_first_entry(&dl_list,
+						      struct request, queuelist);
+				list_del_init(&rq->queuelist);
+				merge_or_insert_to_dl_tree(ad, rq, q, &free);
+			}
+		}
+	}
 
 	blk_mq_free_requests(&free);
 }
@@ -1696,7 +1722,8 @@ static void adios_prepare_request(struct request *rq) {
 	struct adios_rq_data *rd;
 
 	rd = mempool_alloc(ad->rq_data_pool, GFP_ATOMIC);
-	memset(rd, 0, sizeof(*rd));
+	/* Only zero hot fields in cache line 0; grp is initialized on tree insert */
+	memset(rd, 0, offsetof(struct adios_rq_data, grp));
 	rd->rq = rq;
 	/* runs in the submitting task's context */
 	/*
@@ -1765,13 +1792,14 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 	struct list_head *dest_q;
 	u8  dest_idx;
 	u64 added_lat = 0;
-	u32 optype_count[ADIOS_OPTYPES] = {0};
 	u32 count = 0;
 	u8 optype;
 	bool page = !ad->bq_page, dl_idx, bias_idx, update_bias;
 	u32 dl_queued;
 	u8 bq_batch_order;
 	bool stop = false;
+	bool has_base[ADIOS_OPTYPES] = {false};
+	u32 write_blim = ad->batch_limit[ADIOS_WRITE];
 
 	// Reset batch queue counts for the back page
 	memset(&ad->batch_count[page], 0, sizeof(ad->batch_count[page]));
@@ -1779,10 +1807,19 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 	ad->bq_batch_order[page] =
 		bq_batch_order = ad->batch_order;
 
+	rcu_read_lock();
+	for (optype = 0; optype < ADIOS_LM_OPTYPES; optype++)
+		has_base[optype] =
+			!!rcu_dereference(ad->latency_model[optype].params)->base;
+	rcu_read_unlock();
+
+	if (READ_ONCE(ad->fg_active_window_jiffies) && adios_fg_active(ad))
+		write_blim = min(write_blim, 4U);
+
 	do {
 	scoped_guard(spinlock_irqsave, &ad->lock)
 	for (int i = 0; i < ADIOS_MAX_DELETES_PER_LOCK; i++) {
-		bool has_base = false;
+		u32 blim;
 
 		dl_queued = eval_adios_state(ad, ADIOS_STATE_DL);
 		// Check if there are any requests queued in the deadline tree
@@ -1810,26 +1847,13 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		rq = rd->rq;
 		optype = adios_optype(rq);
 
-		rcu_read_lock();
-		has_base =
-			!!rcu_dereference(ad->latency_model[optype].params)->base;
-		rcu_read_unlock();
-
 		// Check batch size and total predicted latency
-		{
-			u32 blim = ad->batch_limit[optype];
-
-			if (optype == ADIOS_WRITE &&
-			    READ_ONCE(ad->fg_active_window_ms) &&
-			    adios_fg_active(ad))
-				blim = min(blim, 4U);
-
-			if (count && (!has_base ||
-					ad->batch_count[page][optype] >= blim ||
-					(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
-				stop = true;
-				break;
-			}
+		blim = (optype == ADIOS_WRITE) ? write_blim : ad->batch_limit[optype];
+		if (count && (!has_base[optype] ||
+				ad->batch_count[page][optype] >= blim ||
+				(tpl + added_lat + rd->pred_lat) > ad->global_latency_window)) {
+			stop = true;
+			break;
 		}
 
 		if (update_bias) {
@@ -1851,7 +1875,6 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		list_add_tail(&rq->queuelist, dest_q);
 		ad->bq_state[page] |= 1U << dest_idx;
 		ad->batch_count[page][optype]++;
-		optype_count[optype]++;
 		added_lat += rd->pred_lat;
 		count++;
 	}} while (!stop);
@@ -1870,8 +1893,8 @@ static bool fill_batch_queues(struct adios_data *ad, u64 tpl) {
 		set_adios_state(ad, ADIOS_STATE_BQ, page, true);
 
 		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
-			if (ad->batch_actual_max_size[optype] < optype_count[optype])
-				ad->batch_actual_max_size[optype] = optype_count[optype];
+			if (ad->batch_actual_max_size[optype] < ad->batch_count[page][optype])
+				ad->batch_actual_max_size[optype] = ad->batch_count[page][optype];
 		if (ad->batch_actual_max_total < count)
 			ad->batch_actual_max_total = count;
 	}
@@ -1925,7 +1948,7 @@ static struct request *pop_next_bq_request_elevator(struct adios_data *ad) {
 	rq = pop_bq_request(ad, bq_idx, direction);
 
 	/* If batch queue for the sync requests just became empty */
-	if (bq_idx == 0 && rq && !(bq_state & 0x1))
+	if (bq_idx == 0 && rq && !(ad->bq_state[ad->bq_page] & 0x1))
 		update_elv_direction(ad);
 
 	return rq;
@@ -1957,8 +1980,8 @@ static struct request *dispatch_from_bq(struct adios_data *ad) {
 	// Refill the batch queues if the back page is empty, dl_tree has work, and
 	// current page is empty or the total ongoing latency is below the threshold
 	if (!bq_page_has_rq(bq_state, !ad->bq_page) &&
-			(!bq_curr_page_has_rq || (!tpl || tpl < div_u64(
-			ad->global_latency_window * ad->bq_refill_below_ratio, 100))) &&
+			(!bq_curr_page_has_rq ||
+			 (!tpl || tpl < READ_ONCE(ad->bq_refill_threshold))) &&
 			eval_this_adios_state(state, ADIOS_STATE_DL))
 		fill_batch_queues(ad, tpl);
 
@@ -2027,7 +2050,7 @@ static inline s64 adios_fg_due(struct adios_data *ad, struct request *rq) {
 static struct request *dispatch_from_fg(struct adios_data *ad) {
 	struct request *rq = NULL;
 
-	if (!atomic_read(&ad->fg_queued))
+	if (!eval_adios_state(ad, ADIOS_STATE_FG))
 		return NULL;
 
 	scoped_guard(spinlock_irqsave, &ad->pq_lock) {
@@ -2035,13 +2058,17 @@ static struct request *dispatch_from_fg(struct adios_data *ad) {
 					struct request, queuelist);
 		struct request *r1 = list_first_entry_or_null(&ad->fg_queue[1],
 					struct request, queuelist);
+		u8 fg_idx = 0;
 
 		rq = r0;
-		if (!r0 || (r1 && adios_fg_due(ad, r1) < adios_fg_due(ad, r0)))
+		if (!r0 || (r1 && adios_fg_due(ad, r1) < adios_fg_due(ad, r0))) {
 			rq = r1;
+			fg_idx = 1;
+		}
 		if (rq) {
 			list_del_init(&rq->queuelist);
-			atomic_dec(&ad->fg_queued);
+			if (list_empty(&ad->fg_queue[fg_idx]))
+				set_adios_state(ad, ADIOS_STATE_FG, fg_idx, false);
 		}
 	}
 	return rq;
@@ -2098,7 +2125,7 @@ found:
 static void update_timer_callback(struct timer_list *t) {
 	struct adios_data *ad = from_timer(ad, t, update_timer);
 
-	for (u8 optype = 0; optype < ADIOS_OPTYPES; optype++)
+	for (u8 optype = 0; optype < ADIOS_LM_OPTYPES; optype++)
 		latency_model_update(ad, &ad->latency_model[optype]);
 }
 
@@ -2107,6 +2134,9 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	struct adios_data *ad = rq->q->elevator->elevator_data;
 	struct adios_rq_data *rd = get_rq_data(rq);
 	union adios_in_flight_rqs ifr;
+	u8 optype;
+	u64 prev, lct, latency;
+	u32 weight = 1;
 
 	/*
 	 * fg9: never queued here (an empty flush, which arrives as a write):
@@ -2122,20 +2152,17 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	};
 	ifr.scalar = atomic64_sub_return(
 		ifr_to_sub.scalar, &ad->in_flight_rqs.atomic);
-	u8 optype = adios_optype(rq);
+	optype = adios_optype(rq);
 
-	unsigned long flags;
-	struct adios_pcpu_completion *pc;
-
-	local_irq_save(flags);
-	pc = this_cpu_ptr(ad->pcpu_completion);
-
-	if (optype == ADIOS_OTHER) {
+	if (unlikely(optype >= ADIOS_LM_OPTYPES)) {
 		// Non-positional commands make the head position unpredictable.
-		// Invalidate our knowledge of the last completed position.
-		if (ad->is_rotational)
-			pc->last_completed_pos = 0;
-		local_irq_restore(flags);
+		if (unlikely(ad->is_rotational)) {
+			unsigned long flags;
+
+			local_irq_save(flags);
+			this_cpu_ptr(ad->pcpu_completion)->last_completed_pos = 0;
+			local_irq_restore(flags);
+		}
 		return;
 	}
 
@@ -2146,31 +2173,30 @@ static void adios_completed_request(struct request *rq, u64 now) {
 	 * spreads completion IRQs over several CPUs (4 on SM8750), so per-CPU
 	 * gaps overestimated latency ~5x (517 us modeled vs 91 us measured).
 	 */
-	u64 prev = atomic64_xchg(&ad->last_completed_ns, ifr.count ? now : 0);
-	u64 lct = max(rq->io_start_time_ns, prev);
+	prev = atomic64_xchg(&ad->last_completed_ns, ifr.count ? now : 0);
+	lct = max(rq->io_start_time_ns, prev);
 
-	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct)) {
-		local_irq_restore(flags);
+	if (!rq->io_start_time_ns || !rd->block_size || unlikely(now < lct))
 		return;
-	}
 
-	u64 latency = now - lct;
+	latency = now - lct;
 
-	u32 weight = 1;
-	if (ad->is_rotational) {
+	if (unlikely(ad->is_rotational)) {
+		unsigned long flags;
+		struct adios_pcpu_completion *pc;
 		sector_t current_pos = blk_rq_pos(rq);
-		// Only calculate seek distance if we have a valid last position.
+
+		local_irq_save(flags);
+		pc = this_cpu_ptr(ad->pcpu_completion);
 		if (pc->last_completed_pos > 0) {
 			u64 seek_distance = abs(
 				(s64)current_pos - (s64)pc->last_completed_pos);
 			if (seek_distance)
 				weight = 65 - __builtin_clzll(seek_distance);
 		}
-		// Update (or re-synchronize) our knowledge of the head position.
 		pc->last_completed_pos = current_pos + blk_rq_sectors(rq);
+		local_irq_restore(flags);
 	}
-
-	local_irq_restore(flags);
 
 	if (latency > ad->lat_model_latency_limit)
 		return;
@@ -2195,7 +2221,7 @@ static void adios_finish_request(struct request *rq) {
 static bool adios_has_work(struct blk_mq_hw_ctx *hctx) {
 	struct adios_data *ad = hctx->queue->elevator->elevator_data;
 
-	return atomic_read(&ad->state) != 0 || atomic_read(&ad->fg_queued);
+	return atomic_read(&ad->state) != 0;
 }
 
 // Initialize the scheduler-specific data for a hardware queue
@@ -2263,7 +2289,6 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		INIT_LIST_HEAD(&ad->prio_queue[i]);
 	INIT_LIST_HEAD(&ad->fg_queue[0]);
 	INIT_LIST_HEAD(&ad->fg_queue[1]);
-	atomic_set(&ad->fg_queued, 0);
 	atomic64_set(&ad->fg_bypassed, 0);
 	atomic64_set(&ad->last_completed_ns, 0);
 
@@ -2277,13 +2302,16 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
 			INIT_LIST_HEAD(&ad->batch_queue[page][optype]);
 
-	ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
-	if (!ad->pcpu_completion) {
-		pr_err("adios: Failed to allocate per-CPU completion data\n");
-		goto destroy_rq_data_pool;
+	ad->is_rotational = !blk_queue_nonrot(q);	/* 6.6: no BLK_FEAT_ROTATIONAL */
+	if (ad->is_rotational) {
+		ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
+		if (!ad->pcpu_completion) {
+			pr_err("adios: Failed to allocate per-CPU completion data\n");
+			goto destroy_rq_data_pool;
+		}
 	}
 
-	for (optype = 0; optype < ADIOS_OPTYPES; optype++) {
+	for (optype = 0; optype < ADIOS_LM_OPTYPES; optype++) {
 		struct latency_model *model = &ad->latency_model[optype];
 		struct latency_model_params *params;
 
@@ -2332,11 +2360,11 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 
 	eq->elevator_data = ad;
 
-	ad->is_rotational = !blk_queue_nonrot(q);	/* 6.6: no BLK_FEAT_ROTATIONAL */
 	ad->global_latency_window = (ad->is_rotational)?
 		default_global_latency_window_rotational:
 		default_global_latency_window;
 	ad->bq_refill_below_ratio = default_bq_refill_below_ratio;
+	adios_update_bq_refill_threshold(ad);
 	for (int i = 0; i < ADIOS_LEVELS; i++) {
 		ad->level_shift[i] = (s64)default_level_shift_us[i] * NSEC_PER_USEC;
 		ad->level_depth_pct[i] = default_level_depth_pct[i];
@@ -2347,8 +2375,11 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	ad->fg_bypass_burst = default_fg_bypass_burst;
 	ad->fg_streak = 0;
 	ad->fg_active_window_ms = default_fg_active_window_ms;
+	ad->fg_active_window_jiffies = default_fg_active_window_ms ?
+		msecs_to_jiffies(default_fg_active_window_ms) : 0;
 	ad->fg_last_jiffies = jiffies - msecs_to_jiffies(1000);
 	ad->async_depth_pct = default_async_depth_pct;	/* before init_hctx */
+	adios_update_depths(ad, q->nr_requests);
 	ad->xr_get_qos = NULL;		/* looked up on first use */
 	spin_lock_init(&ad->xr_lock);
 	ad->xr_qi = 1;
@@ -2374,7 +2405,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 	 * models on non-rotational devices and start in the normal mode.
 	 */
 	if (!ad->is_rotational) {
-		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
+		for (optype = 0; optype < ADIOS_LM_OPTYPES; optype++)
 			if (default_seed_base[optype])
 				sideload_latency_model(&ad->latency_model[optype],
 						       default_seed_base[optype],
@@ -2433,7 +2464,7 @@ static void adios_exit_sched(struct elevator_queue *e) {
 	WARN_ON_ONCE(!list_empty(&ad->fg_queue[0]));
 	WARN_ON_ONCE(!list_empty(&ad->fg_queue[1]));
 
-	for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
+	for (u8 i = 0; i < ADIOS_LM_OPTYPES; i++) {
 		struct latency_model *model = &ad->latency_model[i];
 		struct latency_model_params *params = rcu_access_pointer(model->params);
 
@@ -2596,8 +2627,43 @@ static ssize_t adios_##field##_store( \
 	return count; \
 }
 
-SYSFS_ULL_DECL(global_latency_window, 0, ULLONG_MAX)
+static ssize_t adios_global_latency_window_show(
+		struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%llu\n", ad->global_latency_window);
+}
+
+static ssize_t adios_global_latency_window_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	unsigned long val;
+
+	if (kstrtoul(page, 10, &val))
+		return -EINVAL;
+	ad->global_latency_window = val;
+	adios_update_bq_refill_threshold(ad);
+	return count;
+}
+
 SYSFS_ULL_DECL(compliance_flags, 0, ULLONG_MAX)
+
+static ssize_t adios_bq_refill_below_ratio_show(
+		struct elevator_queue *e, char *page) {
+	struct adios_data *ad = e->elevator_data;
+	return sprintf(page, "%d\n", ad->bq_refill_below_ratio);
+}
+
+static ssize_t adios_bq_refill_below_ratio_store(
+		struct elevator_queue *e, const char *page, size_t count) {
+	struct adios_data *ad = e->elevator_data;
+	int val;
+
+	if (kstrtoint(page, 10, &val) || val < 0 || val > 100)
+		return -EINVAL;
+	ad->bq_refill_below_ratio = val;
+	adios_update_bq_refill_threshold(ad);
+	return count;
+}
 
 #define SYSFS_INT_DECL(field, min_val, max_val) \
 static ssize_t adios_##field##_show( \
@@ -2617,7 +2683,6 @@ static ssize_t adios_##field##_store( \
 	return count; \
 }
 
-SYSFS_INT_DECL(bq_refill_below_ratio, 0, 100)
 SYSFS_INT_DECL(lat_model_latency_limit, 0, 2*NSEC_PER_SEC)
 SYSFS_INT_DECL(batch_order, ADIOS_BO_OPTYPE, !!ad->is_rotational)
 
@@ -2686,7 +2751,7 @@ static ssize_t adios_reset_lat_model_store(
 		if (ret || val != 1)
 			return -EINVAL;
 
-		for (u8 i = 0; i < ADIOS_OPTYPES; i++) {
+		for (u8 i = 0; i < ADIOS_LM_OPTYPES; i++) {
 			model = &ad->latency_model[i];
 			sideload_latency_model(model, 0, 0);
 		}
@@ -2800,6 +2865,7 @@ static ssize_t adios_level_depth_pct_store(
 			return -EINVAL;
 	for (int i = 0; i < ADIOS_LEVELS; i++)
 		WRITE_ONCE(ad->level_depth_pct[i], v[i]);
+	adios_update_depths(ad, ad->queue->nr_requests);
 	return count;
 }
 
@@ -2895,6 +2961,7 @@ static ssize_t adios_fg_active_window_ms_store(
 	if (kstrtouint(page, 10, &v) || v > ADIOS_FG_ACTIVE_WINDOW_MAX_MS)
 		return -EINVAL;
 	WRITE_ONCE(ad->fg_active_window_ms, v);
+	WRITE_ONCE(ad->fg_active_window_jiffies, v ? msecs_to_jiffies(v) : 0);
 	return count;
 }
 
@@ -2912,8 +2979,7 @@ static ssize_t adios_async_depth_pct_store(
 	if (kstrtouint(page, 10, &v) || v < 1 || v > 100)
 		return -EINVAL;
 	WRITE_ONCE(ad->async_depth_pct, v);
-	WRITE_ONCE(ad->async_depth,
-		   max_t(u32, 1, ad->queue->nr_requests * v / 100));
+	adios_update_depths(ad, ad->queue->nr_requests);
 	return count;
 }
 
@@ -2958,12 +3024,9 @@ static ssize_t adios_xr_qi_status_show(struct elevator_queue *e, char *page) {
 // fg3.3: resulting tag limit for writes/async (read-only)
 static ssize_t adios_async_depth_show(struct elevator_queue *e, char *page) {
 	struct adios_data *ad = e->elevator_data;
-	unsigned long nrr = ad->queue->nr_requests;
 
-	/* same formula as adios_limit_depth() uses */
-	return sprintf(page, "%lu of %lu\n",
-		       max_t(unsigned long, 1,
-			     nrr * READ_ONCE(ad->async_depth_pct) / 100), nrr);
+	return sprintf(page, "%u of %lu\n",
+		       READ_ONCE(ad->async_depth), ad->queue->nr_requests);
 }
 
 // Define sysfs attributes for dynamic thresholds
@@ -2976,7 +3039,7 @@ static ssize_t adios_shrink_##name##_store( \
 	ret = kstrtoul(page, 10, &val); \
 	if (ret || val < min_value || val > max_value) \
 		return -EINVAL; \
-	for (u8 i = 0; i < ADIOS_OPTYPES; i++) { \
+	for (u8 i = 0; i < ADIOS_LM_OPTYPES; i++) { \
 		struct latency_model *model = &ad->latency_model[i]; \
 		unsigned long flags; \
 		spin_lock_irqsave(&model->update_lock, flags); \
