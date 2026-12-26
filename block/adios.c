@@ -300,7 +300,6 @@ struct latency_model_params {
 	u64 small_count;
 	u64 large_sum_delay;
 	u64 large_sum_bsize;
-	u64 last_update_jiffies;
 	struct rcu_head rcu;
 };
 
@@ -322,6 +321,7 @@ struct latency_model {
 	u8  lm_shrink_resist;
 	bool dirty;		/* new per-CPU samples since last update */
 	bool has_aggr;		/* unconsumed samples in aggr (under update_lock) */
+	unsigned long last_update_jiffies;
 };
 
 struct adios_pcpu_completion {
@@ -652,8 +652,15 @@ static void latency_model_update(
 	struct latency_model_params *old_params, *new_params;
 
 	/* Fast path: nothing new on any CPU and nothing pending in aggr */
-	if (!READ_ONCE(model->dirty) && !READ_ONCE(model->has_aggr))
+	if (!READ_ONCE(model->dirty) && !READ_ONCE(model->has_aggr)) {
+		/* an idle interval still counts: without this the next few
+		 * samples would be applied at once after a quiet spell */
+		if (time_after_eq(jiffies,
+				  READ_ONCE(model->last_update_jiffies) +
+				  msecs_to_jiffies(LM_INTERVAL_THRESHOLD)))
+			WRITE_ONCE(model->last_update_jiffies, jiffies);
 		return;
+	}
 
 	spin_lock_irqsave(&model->update_lock, flags);
 
@@ -712,7 +719,7 @@ static void latency_model_update(
 	now = jiffies;
 	time_elapsed = unlikely(!old_params->base) ||
 		time_after_eq((unsigned long)now,
-			      (unsigned long)old_params->last_update_jiffies +
+			      READ_ONCE(model->last_update_jiffies) +
 			      msecs_to_jiffies(LM_INTERVAL_THRESHOLD));
 
 	do_small = small_weight && (time_elapsed ||
@@ -761,7 +768,7 @@ static void latency_model_update(
 
 	// Update last updated jiffies if update happened or time has elapsed
 	if (small_processed || large_processed || time_elapsed)
-		new_params->last_update_jiffies = now;
+		WRITE_ONCE(model->last_update_jiffies, now);
 
 	rcu_assign_pointer(model->params, new_params);
 	spin_unlock_irqrestore(&model->update_lock, flags);
@@ -791,6 +798,17 @@ static u8 lm_input_bucket_index(u64 measured, u64 predicted) {
 	return (u8)min_t(u32, bucket_index, LM_LAT_BUCKET_COUNT - 1);
 }
 
+/*
+ * Call after adding a sample to a per-CPU bucket. The barrier pairs with the
+ * one in latency_model_update(): either the updater sees the sample, or we see
+ * ->dirty cleared and set it again.
+ */
+static inline void lm_mark_dirty(struct latency_model *model) {
+	smp_mb();
+	if (!READ_ONCE(model->dirty))
+		WRITE_ONCE(model->dirty, true);
+}
+
 // Input latency data into the latency model
 static void latency_model_input(struct adios_data *ad,
 		struct latency_model *model,
@@ -814,8 +832,7 @@ static void latency_model_input(struct adios_data *ad,
 			latency * weight;
 		local_irq_restore(flags);
 
-		if (!READ_ONCE(model->dirty))
-			smp_store_release(&model->dirty, true);
+		lm_mark_dirty(model);
 
 		if (unlikely(!current_base))
 			latency_model_update(ad, model);
@@ -836,8 +853,7 @@ static void latency_model_input(struct adios_data *ad,
 			(u64)(block_size - LM_BLOCK_SIZE_THRESHOLD) * weight;
 		local_irq_restore(flags);
 
-		if (!READ_ONCE(model->dirty))
-			smp_store_release(&model->dirty, true);
+		lm_mark_dirty(model);
 	}
 }
 
@@ -2302,7 +2318,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 		for (optype = 0; optype < ADIOS_OPTYPES; optype++)
 			INIT_LIST_HEAD(&ad->batch_queue[page][optype]);
 
-	ad->is_rotational = !blk_queue_nonrot(q);	/* 6.6: no BLK_FEAT_ROTATIONAL */
+	ad->is_rotational = !blk_queue_nonrot(q);
 	if (ad->is_rotational) {
 		ad->pcpu_completion = alloc_percpu(struct adios_pcpu_completion);
 		if (!ad->pcpu_completion) {
@@ -2321,7 +2337,7 @@ static int adios_init_sched(struct request_queue *q, struct elevator_type *e) {
 			pr_err("adios: Failed to allocate latency_model_params\n");
 			goto free_buckets;
 		}
-		params->last_update_jiffies = jiffies;
+		model->last_update_jiffies = jiffies;
 		RCU_INIT_POINTER(model->params, params);
 
 		model->pcpu_buckets = alloc_percpu(struct lm_buckets);
@@ -2505,7 +2521,7 @@ static void sideload_latency_model(
 	old_params = rcu_dereference_protected(model->params,
 			lockdep_is_held(&model->update_lock));
 
-	new_params->last_update_jiffies = jiffies;
+	WRITE_ONCE(model->last_update_jiffies, jiffies);
 
 	// Initialize base and its statistics as a single sample.
 	new_params->base = base;
