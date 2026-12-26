@@ -5275,7 +5275,18 @@ static bool f2fs_should_use_dio(struct inode *inode, struct kiocb *iocb,
 	 * that are logical_block_size-aligned but not fs-block aligned.
 	 *
 	 * The below logic implements this behavior.
+	 *
+	 * Arunika: also fall back when the file range is block aligned and
+	 * only the user's buffer is not. Android's dd (toybox) does this for
+	 * block sizes below 128 KiB and got -EINVAL. Kernel users (loop) keep
+	 * the old behavior.
 	 */
+	if (user_backed_iter(iter) &&
+	    IS_ALIGNED(iocb->ki_pos | iov_iter_count(iter),
+		       i_blocksize(inode)) &&
+	    !IS_ALIGNED(iov_iter_alignment(iter), i_blocksize(inode)))
+		return false;
+
 	align = iocb->ki_pos | iov_iter_alignment(iter);
 	if (!IS_ALIGNED(align, i_blocksize(inode)) &&
 	    IS_ALIGNED(align, bdev_logical_block_size(inode->i_sb->s_bdev)))
@@ -5407,6 +5418,12 @@ static ssize_t f2fs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 		if (ret > 0)
 			f2fs_update_iostat(F2FS_I_SB(inode), inode,
 						APP_BUFFERED_READ_IO, ret);
+		/* as after a forced buffered write: don't keep O_DIRECT
+		 * data in the page cache */
+		if (ret > 0 && (iocb->ki_flags & IOCB_DIRECT))
+			invalidate_mapping_pages(inode->i_mapping,
+						 pos >> PAGE_SHIFT,
+						 (pos + ret - 1) >> PAGE_SHIFT);
 	}
 	if (trace_f2fs_dataread_end_enabled())
 		trace_f2fs_dataread_end(inode, pos, ret);
